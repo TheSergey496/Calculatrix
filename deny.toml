@@ -12,11 +12,12 @@ confidence-threshold = 0.93
 allow = [
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0",
+    "MPL-2.0", "NCSA"
 ]
 
 [bans]
 multiple-versions = "warn"
-wildcards = "warn"          # tighten to "deny" in P1 once the graph is stable
+wildcards = "warn"
 
 [sources]
 unknown-registry = "deny"
