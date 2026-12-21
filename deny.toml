@@ -8,16 +8,27 @@ yanked = "deny"
 
 [licenses]
 confidence-threshold = 0.93
-# Start strict. Every addition is a reviewed decision (see D1 / Symbolica).
+# Start strict. Every addition is a reviewed decision, recorded with its reason and origin.
+# This gate is what protects us from the Symbolica situation (see docs/adr, decision D1).
 allow = [
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0",
-    "MPL-2.0", "NCSA"
+
+    # MPL-2.0 - file-level copyleft. Enters via wry -> dirs -> dirs-sys -> option-ext 0.2.0,
+    # and possibly selectors / dtoa-short in the WebView chain. Consumed unmodified, so it
+    # imposes no obligation on our own sources. Re-review if we ever vendor or patch it.
+    "MPL-2.0",
+
+    # NCSA (University of Illinois/NCSA Open Source License) - permissive, BSD-style,
+    # OSI-approved and GPL-compatible. Attribution-only: keep copyright notices and
+    # disclaimers in source and binary distributions; no copyleft, no linking restriction.
+    # Required by: <record the crate name from `cargo deny list`>
+    "NCSA",
 ]
 
 [bans]
-multiple-versions = "warn"
-wildcards = "warn"
+multiple-versions = "warn"   # thiserror 1.x (cairo-rs) and 2.x coexist; expected
+wildcards = "warn"           # tighten to "deny" in P1 once the graph is stable
 
 [sources]
 unknown-registry = "deny"

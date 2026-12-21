@@ -3,8 +3,13 @@
 A cross-platform engineering and scientific calculator, written entirely in Rust.
 
 **Status: Phase 0 — skeleton.** No calculator functionality is implemented yet.
-Verified building and running on **Windows** and **Android**. Linux and macOS are
-targeted but not yet verified.
+
+| Platform | State |
+|---|---|
+| Windows | builds and runs |
+| Android | builds and runs (local build; CI job not yet enabled) |
+| Linux | compile- and lint-checked in CI; not yet run |
+| macOS | compile-checked in CI; not yet run |
 
 ## Architecture
 
@@ -23,7 +28,7 @@ UI framework, so it stays reusable if the frontend is ever replaced.
 `calc-storage`, `calc-plot`, `calc-linear-algebra`, `calc-solvers` and `calc-symbolic`
 exist as directories and are activated in later phases.
 
-See `docs/architecture.md` for the full plan and `docs/adr/` for the decision log.
+See `docs/adr/README.md` for the architectural decision log.
 
 ## Prerequisites
 
