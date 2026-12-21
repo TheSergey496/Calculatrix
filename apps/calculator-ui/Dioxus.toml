@@ -1,0 +1,9 @@
+# VERIFY (V3): keys and defaults differ across dx releases; dx warns on unknown keys.
+[application]
+name = "calculatrix"
+asset_dir = "assets"
+
+[bundle]
+identifier = "org.TheSergey496.calculatrix"
+publisher = "Calculatrix"
+# icon = [...]   # P5, once real icons exist. Bundling is not part of P0.

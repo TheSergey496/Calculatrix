@@ -1,0 +1,16 @@
+[package]
+name = "calc-parser"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+publish.workspace      = true
+
+[dependencies]
+calc-domain = { workspace = true }
+thiserror   = { workspace = true }
+
+# P1 dev-deps: insta.  Optional alternative per D2: chumsky = "1".
+
+[lints]
+workspace = true

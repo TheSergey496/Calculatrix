@@ -1,0 +1,5 @@
+# No machine specific paths here. Android toolchain config comes from dx / cargo-ndk env.
+[alias]
+check-all = "check --workspace --all-targets"
+lint      = "clippy --workspace --all-targets -- -D warnings"
+fmt-check = "fmt --all -- --check"

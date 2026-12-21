@@ -1,0 +1,9 @@
+/target
+**/dist
+.dioxus/
+*.sqlite
+*.sqlite3
+*.db
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,16 @@
+[package]
+name = "calc-units"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+publish.workspace      = true
+
+[dependencies]
+calc-domain = { workspace = true }
+thiserror   = { workspace = true }
+
+# P1 dev-deps: approx, proptest.
+
+[lints]
+workspace = true

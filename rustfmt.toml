@@ -1,0 +1,4 @@
+edition = "2024"
+max_width = 100
+newline_style = "Unix"
+# Stable options only. No nightly only knobs (imports_granularity, group_imports).
