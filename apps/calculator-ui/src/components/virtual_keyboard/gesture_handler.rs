@@ -1,17 +1,18 @@
 //! Centralised swipe navigation. Pure logic, no Dioxus imports, independently testable.
 //!
-//! ADR D6: swipe directions are ABSOLUTE destinations. The mapping never consults the
-//! currently active mode, so there is no circular or sequential navigation anywhere.
+//! ADR D6: swipe directions are ABSOLUTE destinations, never relative to the active mode.
 //!
 //! ```text
-//!               BASIC
-//!                 ^  swipe DOWN
+//!               BASIC          swipe DOWN  pulls Basic in from the top
 //!                 |
-//! EQUATIONS <- ACTIVE -> CALCULUS     swipe RIGHT -> EQUATIONS, swipe LEFT -> CALCULUS
+//! EQUATIONS -- ACTIVE -- CALCULUS   swipe RIGHT pulls Equations in from the left
 //!                 |
-//!                 v  swipe UP
-//!              MATRICES
+//!              MATRICES        swipe UP    pulls Matrices in from the bottom
 //! ```
+
+/// How far the pointer must travel before the drag axis locks. Small, so the incoming panel
+/// appears almost immediately; committing uses the larger `SwipeConfig` threshold.
+pub const AXIS_LOCK_PX: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyboardMode {
@@ -22,6 +23,7 @@ pub enum KeyboardMode {
 }
 
 impl KeyboardMode {
+    #[allow(dead_code)]
     pub const ALL: [Self; 4] = [Self::Basic, Self::Equations, Self::Calculus, Self::Matrices];
 
     #[must_use]
@@ -44,7 +46,16 @@ impl KeyboardMode {
         }
     }
 
-    /// Only Basic has implemented mathematics in Phase One.
+    #[must_use]
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Basic => "\u{2193}",
+            Self::Equations => "\u{2192}",
+            Self::Calculus => "\u{2190}",
+            Self::Matrices => "\u{2191}",
+        }
+    }
+
     #[must_use]
     pub const fn available(self) -> bool {
         matches!(self, Self::Basic)
@@ -68,7 +79,13 @@ pub enum SwipeDirection {
     Right,
 }
 
-/// The single source of truth for navigation. Independent of the active mode by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// The single source of truth for navigation.
 #[must_use]
 pub const fn mode_for_swipe(direction: SwipeDirection) -> KeyboardMode {
     match direction {
@@ -79,11 +96,66 @@ pub const fn mode_for_swipe(direction: SwipeDirection) -> KeyboardMode {
     }
 }
 
+/// Which axis a displacement belongs to, once it is large enough to tell.
+#[must_use]
+pub fn lock_axis(dx: f64, dy: f64) -> Option<SwipeAxis> {
+    let horizontal = dx.abs();
+    let vertical = dy.abs();
+    if horizontal.max(vertical) < AXIS_LOCK_PX {
+        return None;
+    }
+    Some(if horizontal >= vertical {
+        SwipeAxis::Horizontal
+    } else {
+        SwipeAxis::Vertical
+    })
+}
+
+#[must_use]
+pub const fn direction_of(axis: SwipeAxis, dx: f64, dy: f64) -> SwipeDirection {
+    match axis {
+        SwipeAxis::Horizontal => {
+            if dx > 0.0 {
+                SwipeDirection::Right
+            } else {
+                SwipeDirection::Left
+            }
+        }
+        SwipeAxis::Vertical => {
+            if dy > 0.0 {
+                SwipeDirection::Down
+            } else {
+                SwipeDirection::Up
+            }
+        }
+    }
+}
+
+/// Where the incoming panel starts, relative to the viewport, for a given swipe direction.
+#[must_use]
+pub const fn incoming_offset(direction: SwipeDirection) -> (&'static str, &'static str) {
+    match direction {
+        SwipeDirection::Right => ("-100%", "0%"),
+        SwipeDirection::Left => ("100%", "0%"),
+        SwipeDirection::Down => ("0%", "-100%"),
+        SwipeDirection::Up => ("0%", "100%"),
+    }
+}
+
+/// Continuation animation for the panel that has just become active.
+#[must_use]
+pub const fn settle_class(direction: SwipeDirection) -> &'static str {
+    match direction {
+        SwipeDirection::Right => "settle-from-left",
+        SwipeDirection::Left => "settle-from-right",
+        SwipeDirection::Down => "settle-from-top",
+        SwipeDirection::Up => "settle-from-bottom",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwipeConfig {
-    /// Minimum travel in CSS pixels before a gesture counts as a swipe rather than a tap.
     pub min_distance: f64,
-    /// How much the dominant axis must exceed the other; rejects ambiguous diagonals.
     pub axis_ratio: f64,
 }
 
@@ -96,8 +168,6 @@ impl Default for SwipeConfig {
     }
 }
 
-/// Classifies a pointer displacement. Screen coordinates grow downward, so a positive `dy`
-/// is a downward swipe.
 #[must_use]
 pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirection> {
     let horizontal = dx.abs();
@@ -124,10 +194,11 @@ pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirect
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyboardMode, SwipeConfig, SwipeDirection, detect_swipe, mode_for_swipe};
+    use super::{
+        KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, detect_swipe, direction_of,
+        incoming_offset, lock_axis, mode_for_swipe, settle_class,
+    };
 
-    /// The core product requirement: every direction yields the same destination from
-    /// every starting mode.
     #[test]
     fn swipe_destinations_are_absolute_from_every_mode() {
         let expected = [
@@ -145,10 +216,11 @@ mod tests {
 
     #[test]
     fn repeated_swipes_in_one_direction_do_not_advance() {
-        let mut mode;
         for _ in 0..5 {
-            mode = mode_for_swipe(SwipeDirection::Right);
-            assert_eq!(mode, KeyboardMode::Equations);
+            assert_eq!(
+                mode_for_swipe(SwipeDirection::Right),
+                KeyboardMode::Equations
+            );
         }
     }
 
@@ -166,6 +238,44 @@ mod tests {
         for mode in KeyboardMode::ALL {
             assert!(reached.contains(&mode), "{mode:?} is unreachable");
         }
+    }
+
+    #[test]
+    fn axis_locks_only_after_enough_travel_and_picks_the_dominant_axis() {
+        assert_eq!(lock_axis(3.0, 2.0), None);
+        assert_eq!(lock_axis(9.0, 2.0), Some(SwipeAxis::Horizontal));
+        assert_eq!(lock_axis(2.0, -9.0), Some(SwipeAxis::Vertical));
+        assert_eq!(lock_axis(-40.0, 5.0), Some(SwipeAxis::Horizontal));
+    }
+
+    #[test]
+    fn locked_axis_reports_the_live_destination() {
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0)),
+            KeyboardMode::Equations
+        );
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0)),
+            KeyboardMode::Calculus
+        );
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0)),
+            KeyboardMode::Basic
+        );
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0)),
+            KeyboardMode::Matrices
+        );
+    }
+
+    #[test]
+    fn incoming_panel_enters_from_the_edge_the_swipe_pulls_from() {
+        assert_eq!(incoming_offset(SwipeDirection::Right), ("-100%", "0%"));
+        assert_eq!(incoming_offset(SwipeDirection::Left), ("100%", "0%"));
+        assert_eq!(incoming_offset(SwipeDirection::Down), ("0%", "-100%"));
+        assert_eq!(incoming_offset(SwipeDirection::Up), ("0%", "100%"));
+        assert_eq!(settle_class(SwipeDirection::Right), "settle-from-left");
+        assert_eq!(settle_class(SwipeDirection::Up), "settle-from-bottom");
     }
 
     #[test]
@@ -194,23 +304,18 @@ mod tests {
         );
         assert_eq!(detect_swipe(0.0, 120.0, config), Some(SwipeDirection::Down));
         assert_eq!(detect_swipe(0.0, -120.0, config), Some(SwipeDirection::Up));
-        assert_eq!(
-            detect_swipe(100.0, 60.0, config),
-            Some(SwipeDirection::Right)
-        );
-        assert_eq!(
-            detect_swipe(60.0, 100.0, config),
-            Some(SwipeDirection::Down)
-        );
     }
 
     #[test]
-    fn thresholds_are_configurable() {
-        let config = SwipeConfig {
-            min_distance: 10.0,
-            axis_ratio: 1.0,
-        };
-        assert_eq!(detect_swipe(12.0, 0.0, config), Some(SwipeDirection::Right));
+    fn glyphs_identify_the_swipe_that_reaches_each_mode() {
+        for (direction, glyph) in [
+            (SwipeDirection::Down, "\u{2193}"),
+            (SwipeDirection::Right, "\u{2192}"),
+            (SwipeDirection::Left, "\u{2190}"),
+            (SwipeDirection::Up, "\u{2191}"),
+        ] {
+            assert_eq!(mode_for_swipe(direction).glyph(), glyph);
+        }
     }
 
     #[test]

@@ -178,25 +178,33 @@ impl Parser<'_> {
                 let value = text
                     .parse::<f64>()
                     .map_err(|_| CalcError::InvalidNumber { at })?;
-                Expr::Number(value)
+                Expr::Number {
+                    value,
+                    span: token.span,
+                }
             }
             TokenKind::InvalidNumber => return Err(CalcError::InvalidNumber { at }),
             TokenKind::Unknown => return Err(CalcError::UnexpectedCharacter { at }),
             TokenKind::Minus => {
                 self.pos += 1;
+                let operand = self.expr(NEG_BP, depth + 1)?;
+                let span = Span::new(at, operand.span().end);
                 Expr::Neg {
-                    operand: Box::new(self.expr(NEG_BP, depth + 1)?),
-                    span: token.span,
+                    operand: Box::new(operand),
+                    span,
                 }
             }
             TokenKind::OpenParen => {
                 self.pos += 1;
                 let inner = self.expr(0, depth + 1)?;
-                match self.peek() {
-                    Some(next) if next.kind == TokenKind::CloseParen => self.pos += 1,
+                let close = match self.peek() {
+                    Some(next) if next.kind == TokenKind::CloseParen => next.span,
                     _ => return Err(CalcError::UnmatchedParen { at }),
-                }
-                inner
+                };
+                self.pos += 1;
+                // The tree shape is unchanged; only the rendered range grows so that the
+                // parentheses the user typed are preserved on screen.
+                inner.widened(Span::new(at, close.end))
             }
             TokenKind::CloseParen => return Err(CalcError::UnmatchedParen { at }),
             _ => return Err(CalcError::ExpectedNumber { at }),
@@ -213,11 +221,13 @@ impl Parser<'_> {
             }
             self.pos += 1;
             let rhs = self.expr(r_bp, depth)?;
+            let span = Span::new(lhs.span().start, rhs.span().end);
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
-                span: token.span,
+                span,
+                op_span: token.span,
             };
         }
 
@@ -296,6 +306,41 @@ mod tests {
             *lhs,
             Expr::Binary {
                 op: BinaryOp::Sub,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn node_spans_cover_the_whole_subexpression() {
+        let expr = parse("125/8").unwrap();
+        assert_eq!(expr.span().start, 0);
+        assert_eq!(expr.span().end, 5);
+        let Expr::Binary {
+            lhs, rhs, op_span, ..
+        } = expr
+        else {
+            panic!("expected a binary expression");
+        };
+        assert_eq!(lhs.span().start, 0);
+        assert_eq!(lhs.span().end, 3);
+        assert_eq!(rhs.span().start, 4);
+        assert_eq!(rhs.span().end, 5);
+        assert_eq!(op_span.start, 3);
+    }
+
+    #[test]
+    fn parentheses_widen_the_span_they_wrap() {
+        let expr = parse("(2+3)/4").unwrap();
+        let Expr::Binary { lhs, .. } = expr else {
+            panic!("expected a binary expression");
+        };
+        assert_eq!(lhs.span().start, 0);
+        assert_eq!(lhs.span().end, 5);
+        assert!(matches!(
+            *lhs,
+            Expr::Binary {
+                op: BinaryOp::Add,
                 ..
             }
         ));

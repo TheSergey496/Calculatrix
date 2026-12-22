@@ -1,0 +1,177 @@
+//! End-to-end tests through the application layer only, exactly as the UI uses it.
+
+use calc_application::{
+    HistoryEntry, InputBuffer, Notation, Outcome, Precision, editable_notation, evaluate, notation,
+    recall, recall_result, submit,
+};
+
+const LIMIT: usize = 200;
+const P: Precision = Precision::DEFAULT;
+
+fn flatten(node: &Notation, out: &mut String) {
+    match node {
+        Notation::Text { text, .. } => out.push_str(text),
+        Notation::Caret => out.push('|'),
+        Notation::Row(parts) => {
+            for part in parts {
+                flatten(part, out);
+            }
+        }
+        Notation::Fraction {
+            numerator,
+            denominator,
+        } => {
+            out.push('(');
+            flatten(numerator, out);
+            out.push_str(")/(");
+            flatten(denominator, out);
+            out.push(')');
+        }
+    }
+}
+
+fn rendered(node: &Notation) -> String {
+    let mut out = String::new();
+    flatten(node, &mut out);
+    out
+}
+
+#[test]
+fn arithmetic_precedence_parentheses_and_unary_minus() {
+    assert!((evaluate("2+3*4", P).unwrap() - 14.0).abs() < f64::EPSILON);
+    assert!((evaluate("(2+3)*4", P).unwrap() - 20.0).abs() < f64::EPSILON);
+    assert!((evaluate("2*(3+4*(5-1))", P).unwrap() - 38.0).abs() < f64::EPSILON);
+    assert!((evaluate("-7", P).unwrap() + 7.0).abs() < f64::EPSILON);
+    assert!((evaluate("2*-3", P).unwrap() + 6.0).abs() < f64::EPSILON);
+    assert!((evaluate(".5*4", P).unwrap() - 2.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn invalid_expressions_and_division_by_zero_are_errors() {
+    for input in [
+        "", "2+", "(1+2", "1+2)", "2+*3", "abc", "2..3", "2 3", "1/0", "5/(3-3)",
+    ] {
+        assert!(evaluate(input, P).is_err(), "{input:?} should be rejected");
+    }
+    assert!(
+        evaluate("1/0", P)
+            .unwrap_err()
+            .to_string()
+            .contains("Division by zero")
+    );
+}
+
+#[test]
+fn every_result_is_rounded_to_the_configured_precision() {
+    let two = Precision::new(2);
+    assert!((evaluate("1/3", two).unwrap() - 0.33).abs() < 1e-12);
+    assert!((evaluate("2/3", two).unwrap() - 0.67).abs() < 1e-12);
+    assert!((evaluate("1/3", Precision::new(0)).unwrap() - 0.0).abs() < f64::EPSILON);
+
+    let mut buffer = InputBuffer::new();
+    let mut history = Vec::new();
+    buffer.insert("1/3");
+    submit(&mut buffer, &mut history, LIMIT, two);
+    assert_eq!(buffer.text(), "0.33");
+    buffer.insert("*3");
+    submit(&mut buffer, &mut history, LIMIT, two);
+    assert_eq!(buffer.text(), "0.99");
+}
+
+#[test]
+fn copying_an_answer_copies_its_visible_form() {
+    let mut buffer = InputBuffer::new();
+    let mut history = Vec::new();
+    buffer.insert("125*8");
+    submit(&mut buffer, &mut history, LIMIT, P);
+    buffer.clear();
+    recall_result(&history, 0, &mut buffer);
+    assert_eq!(buffer.text(), history[0].outcome.text());
+    assert_eq!(buffer.text(), "1000");
+    buffer.insert("+250");
+    submit(&mut buffer, &mut history, LIMIT, P);
+    assert_eq!(buffer.text(), "1250");
+
+    buffer.clear();
+    buffer.insert("1/3");
+    submit(&mut buffer, &mut history, LIMIT, P);
+    let shown = history.last().unwrap().outcome.text().to_string();
+    buffer.clear();
+    recall_result(&history, history.len() - 1, &mut buffer);
+    assert_eq!(buffer.text(), shown);
+    assert_eq!(shown, "0.3333333333");
+}
+
+#[test]
+fn clicking_an_expression_still_loads_the_expression() {
+    let mut buffer = InputBuffer::new();
+    let mut history = Vec::new();
+    buffer.insert("125*8");
+    submit(&mut buffer, &mut history, LIMIT, P);
+    buffer.clear();
+    recall(&history, 0, &mut buffer);
+    assert_eq!(buffer.text(), "125*8");
+}
+
+#[test]
+fn cursor_can_be_placed_anywhere_and_edits_follow_it() {
+    let mut buffer = InputBuffer::new();
+    buffer.insert("125*8");
+    buffer.set_cursor(3);
+    assert_eq!(buffer.cursor(), 3);
+    buffer.insert("+1");
+    assert_eq!(buffer.text(), "125+1*8");
+    buffer.move_left();
+    buffer.move_left();
+    buffer.backspace();
+    assert_eq!(buffer.text(), "12+1*8");
+    buffer.home();
+    assert_eq!(buffer.cursor(), 0);
+    buffer.end();
+    assert_eq!(buffer.cursor(), buffer.text().len());
+    assert_eq!(rendered(&editable_notation("12+3", 2)), "12|+3");
+}
+
+#[test]
+fn history_limit_keeps_newest_and_never_trims_the_active_expression() {
+    let mut history = Vec::new();
+    let mut buffer = InputBuffer::new();
+    for index in 1..=10 {
+        buffer.clear();
+        buffer.insert(&format!("{index}*1"));
+        submit(&mut buffer, &mut history, 4, P);
+        assert_eq!(buffer.text(), index.to_string());
+    }
+    let inputs: Vec<&str> = history.iter().map(|entry| entry.input.as_str()).collect();
+    assert_eq!(inputs, vec!["7*1", "8*1", "9*1", "10*1"]);
+}
+
+#[test]
+fn error_entries_have_no_copyable_answer() {
+    let history = vec![HistoryEntry {
+        input: "1/0".to_string(),
+        outcome: Outcome::Error("Division by zero at position 2".to_string()),
+    }];
+    let mut buffer = InputBuffer::new();
+    buffer.insert("9");
+    recall_result(&history, 0, &mut buffer);
+    assert_eq!(buffer.text(), "9");
+}
+
+#[test]
+fn fractions_render_vertically_for_short_and_long_operands() {
+    assert!(matches!(notation("1/2"), Notation::Fraction { .. }));
+    assert_eq!(rendered(&notation("1/2")), "(1)/(2)");
+    assert_eq!(
+        rendered(&notation("(123456+7)/(89*10)")),
+        "((123456+7))/((89*10))"
+    );
+    assert_eq!(rendered(&notation("1/2/3")), "((1)/(2))/(3)");
+    assert!((evaluate("(123456+7)/(89*10)", P).unwrap() - 138.722_471_910_1).abs() < 1e-8);
+}
+
+#[test]
+fn incomplete_input_renders_verbatim_with_a_caret() {
+    assert_eq!(rendered(&notation("125/")), "125/");
+    assert_eq!(rendered(&editable_notation("125/", 4)), "125/|");
+}

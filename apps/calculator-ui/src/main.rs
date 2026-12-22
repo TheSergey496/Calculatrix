@@ -7,6 +7,7 @@ mod app;
 mod components;
 mod platform;
 mod screens;
+mod settings;
 mod state;
 mod themes;
 

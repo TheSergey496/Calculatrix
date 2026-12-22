@@ -6,19 +6,23 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  ANDROID_MIN_SDK: "24"
+  ANDROID_PLATFORM: "android-35"
+  ANDROID_BUILD_TOOLS: "35.0.0"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  DIOXUS_CLI_VERSION: "0.7.10"
 
 jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # VERIFY (V6): package names against the pinned wry/webkit2gtk requirement.
       - run: |
           sudo apt-get update && sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
             libgtk-3-dev librsvg2-dev libxdo-dev pkg-config build-essential
       - uses: Swatinem/rust-cache@v2
-      - run: rustup show          # installs the pinned toolchain from rust-toolchain.toml
+      - run: rustup show
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -41,18 +45,35 @@ jobs:
         with: { tool: cargo-deny }
       - run: cargo deny check
 
-  # DISABLED until V6 (SDK/NDK/minSdk) is confirmed against the dx 0.7.10 docs.
-  # Enable by removing `&& false` and replacing every <PIN>.
   android:
-    if: github.event_name == 'workflow_dispatch' && false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
-      - run: sdkmanager "ndk;<PIN>" "platforms;android-<PIN>" "build-tools;<PIN>"
+      - name: Install pinned SDK and NDK
+        run: |
+          sdkmanager "platform-tools" \
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android
-      - run: cargo install dioxus-cli --locked --version 0.7.10
-      - run: dx build --platform android --target aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install matching Dioxus CLI
+        run: cargo install dioxus-cli --locked --version "${DIOXUS_CLI_VERSION}"
+      - name: Build debug APK
         working-directory: apps/calculator-ui
+        run: dx build --platform android --target aarch64-linux-android
+      - name: Report the generated Android baseline
+        run: |
+          echo "Project minimum API level: ${ANDROID_MIN_SDK}"
+          grep -RIn --include=*.gradle --include=*.kts --include=AndroidManifest.xml \
+            -e minSdk -e uses-sdk . || echo "No generated Gradle/manifest found in the workspace."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calculatrix-android-debug
+          path: |
+            **/*.apk
+          if-no-files-found: warn

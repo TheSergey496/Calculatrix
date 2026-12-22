@@ -18,6 +18,46 @@ impl Span {
     }
 }
 
+/// Decimal places every result is rounded to before it is shown, stored or chained.
+///
+/// The ceiling is `MAX_DECIMALS`, not a policy choice: evaluation is `f64`, which carries
+/// roughly 15–17 significant decimal digits. Asking for more would print binary noise rather
+/// than mathematics. Truly arbitrary precision needs the exact-decimal engine deferred by
+/// ADR D7; this type is the seam it plugs into, and raising `MAX_DECIMALS` is the only change
+/// required at that point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Precision {
+    decimals: u8,
+}
+
+impl Precision {
+    pub const MAX_DECIMALS: u8 = 15;
+    pub const DEFAULT: Self = Self { decimals: 10 };
+
+    /// Clamped constructor: out-of-range requests saturate instead of failing.
+    #[must_use]
+    pub const fn new(decimals: u8) -> Self {
+        Self {
+            decimals: if decimals > Self::MAX_DECIMALS {
+                Self::MAX_DECIMALS
+            } else {
+                decimals
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn decimals(self) -> u8 {
+        self.decimals
+    }
+}
+
+impl Default for Precision {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Binary operators supported in Phase One.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
@@ -29,11 +69,16 @@ pub enum BinaryOp {
 
 /// A parsed expression tree.
 ///
-/// Deliberately a boxed recursive tree for now. When a CAS arrives (ADR D1) this may move
-/// to an arena with hash-consing; the parser is the only producer, so the change is contained.
+/// Every node carries the full source `span` it covers, including any parentheses that wrap
+/// it. Display code slices the original text with these spans, so rendering never has to
+/// re-print numbers or guess where an operand ends. `op_span` stays separate so diagnostics
+/// can point at the operator itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    Number(f64),
+    Number {
+        value: f64,
+        span: Span,
+    },
     Neg {
         operand: Box<Expr>,
         span: Span,
@@ -43,7 +88,38 @@ pub enum Expr {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
         span: Span,
+        op_span: Span,
     },
+}
+
+impl Expr {
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Number { span, .. } | Self::Neg { span, .. } | Self::Binary { span, .. } => *span,
+        }
+    }
+
+    #[must_use]
+    pub fn widened(self, span: Span) -> Self {
+        match self {
+            Self::Number { value, .. } => Self::Number { value, span },
+            Self::Neg { operand, .. } => Self::Neg { operand, span },
+            Self::Binary {
+                op,
+                lhs,
+                rhs,
+                op_span,
+                ..
+            } => Self::Binary {
+                op,
+                lhs,
+                rhs,
+                span,
+                op_span,
+            },
+        }
+    }
 }
 
 /// Every failure the core can report. `at` is a zero-based byte offset; messages are 1-based.
@@ -69,4 +145,17 @@ pub enum CalcError {
     Overflow,
     #[error("Expression is nested too deeply")]
     NestingTooDeep,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Precision;
+
+    #[test]
+    fn precision_clamps_to_the_representable_ceiling() {
+        assert_eq!(Precision::new(0).decimals(), 0);
+        assert_eq!(Precision::new(6).decimals(), 6);
+        assert_eq!(Precision::new(200).decimals(), Precision::MAX_DECIMALS);
+        assert_eq!(Precision::default().decimals(), 10);
+    }
 }

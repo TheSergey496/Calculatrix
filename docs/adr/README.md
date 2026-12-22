@@ -4,33 +4,53 @@
 |----|----------|--------|
 | D1 | Symbolic engine deferred; Symbolica blocked on license + Android + native-dep due diligence | Approved |
 | D2 | Hand-written lexer + Pratt parser; Chumsky is the reversible fallback | Approved |
-| D3 | Runtime dimension model; uom rejected for the core (compile-time vs runtime) | Approved |
+| D3 | Runtime dimension model; uom rejected for the core | Approved |
 | D4 | rusqlite + bundled SQLite; redb is the pure-Rust fallback | Approved |
-| D5 | Phased crate activation; deferred crates are directories until their phase | Approved |
-| D6 | Keyboard swipe navigation uses absolute direction-to-mode mapping, never relative | Approved (P1) |
+| D5 | Phased crate activation | Approved |
+| D6 | Swipe navigation uses absolute direction-to-mode mapping, never relative | Approved (P1) |
 | D7 | Phase One is real-valued arithmetic only; units and complex values deferred | Approved (P1) |
-| D8 | Expression display is a presentation-only layout tree with natural height | Approved (P1) |
+| D8 | Expression display is a notation tree from the application layer, natural height | Approved (P1) |
+| D9 | Hard-coded typed `AppSettings` is the single configuration location | Approved |
+| D10 | Division renders as a vertical fraction; `Expr` carries full source spans | Approved |
+| D11 | One precision setting rounds shown, stored, chained and copied values alike | Approved |
+| D12 | The keyboard drag follows the pointer and previews the destination panel | Approved |
+| D13 | The active expression has a movable caret; cursor keys live above the keyboard | Approved |
+| D14 | Android baseline: minSdk 24, target/compileSdk 35, NDK 27.2.12479018, JDK 17 | Approved |
 
-## D6 — Absolute swipe navigation
+## D11 — Precision
 
-Swipe DOWN is always Basic, RIGHT always Equations, LEFT always Calculus, UP always Matrices,
-regardless of the active mode. The mapping is one `const fn` in
-`components/virtual_keyboard/gesture_handler.rs` with no Dioxus imports, tested across all
-4 starting modes × 4 directions. Circular or sequential navigation is prohibited: repeating
-a swipe must be idempotent. Mode tabs provide a gesture-free alternative.
+`Precision { decimals }` lives in `calc-domain` and is set once in `AppSettings`. Every result
+is rounded through `calc_numeric::format_real`, and `round_real` turns that same text back into
+the number used for chaining. History stores one string — the visible one — so copying an
+answer copies exactly what is displayed. There is no hidden high-precision twin.
 
-## D7 — Phase One scope
+The ceiling is `Precision::MAX_DECIMALS = 15`, because evaluation is `f64` (~15–17 significant
+decimal digits). Larger values would print binary noise. Arbitrary precision requires the
+exact-decimal engine deferred by D7; `Precision` is the seam it plugs into.
 
-The Phase One brief specifies basic arithmetic only. `calc-units` therefore stays a skeleton
-and `calc-domain` gains no `Dimension`/`UnitId` yet: unused types would be dead code and would
-fail CI's `-D warnings`. Evaluation returns `f64`; complex and quantity values extend this in
-P4 and the units phase respectively. Implicit multiplication is rejected until unit suffixes
-are specified, so that `2m` cannot silently mean `2*m`.
+## D12 — Live drag
 
-## D8 — Expression display
+The drag locks an axis after 8 px, then translates the active panel with the pointer while the
+destination panel is rendered beside it, entering from the edge that swipe pulls from
+(RIGHT → Equations from the left, LEFT → Calculus from the right, DOWN → Basic from the top,
+UP → Matrices from the bottom). Transforms are clamped in CSS with `clamp(-100%, …, 100%)`, so
+no DOM measurement is needed and the panels can never leave a gap. Release commits only above
+the `SwipeConfig` threshold; otherwise the panel transitions back. On commit the landing panel
+animates from the exact offset the preview occupied, so there is no jump. Destination is still
+chosen by `mode_for_swipe` alone — absolute, never relative.
 
-`MathLayout` is a presentation tree (`Row`, `Atom`) rendered recursively. Rows have no fixed
-height, no scaling and no clipping; long expressions wrap and grow the row, and the history
-container scrolls. `Fraction`, `Script` and `Matrix` variants will be added together with an
-AST-to-layout lowering in the application layer — not faked in the UI. Syntax colouring reuses
-`calc-parser::lex` via `calc-application::display_tokens`, so no parsing happens in components.
+## D13 — Movable caret
+
+`InputBuffer` owns a character-boundary `cursor`. `editable_notation` explodes leaves to one
+character each and inserts a `Caret` node, so tapping any character places the cursor there and
+the caret renders inside fractions too. Home/Left/Right/End buttons occupy the strip above the
+keyboard, outside the swipe surface, and mirror the physical arrow/Home/End keys. Mode
+switching is by drag; the arrow keys now belong to the cursor.
+
+## D14 — Android baseline
+
+minSdk 24 (Android 7.0) is the floor: it is the oldest release with a WebView that reliably
+supports pointer events, CSS `clamp()` and custom properties, all of which the keyboard drag
+depends on. targetSdk/compileSdk 35, NDK 27.2.12479018, JDK 17. `scripts/android-setup.sh`
+installs the pinned components; the CI `android` job builds a debug APK on every push and
+prints the generated Gradle/manifest baseline so any drift from minSdk 24 is visible.

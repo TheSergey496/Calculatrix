@@ -1,18 +1,12 @@
-//! Presentation-only layout tree for mathematical notation.
+//! Renders the notation tree produced by `calc-application`. Presentation only.
 //!
-//! Rows take their natural height: nothing here scales, clips or fixes a row height, so
-//! fractions, scripts and matrices can be added later without reworking the container.
-//! Phase One produces `Row` of `Atom` only. `Fraction`, `Script` and `Matrix` variants will
-//! be introduced together with the AST-to-layout lowering in the application layer.
+//! Every container takes its natural height: nothing scales, clips or fixes a row height, so
+//! fractions grow the line instead of being squeezed into it. In editable mode each character
+//! is its own tap target that places the caret.
 
-use calc_application::{DisplayToken, TokenClass};
+use crate::state::SessionState;
+use calc_application::{Notation, TokenClass};
 use dioxus::prelude::*;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum MathLayout {
-    Row(Vec<MathLayout>),
-    Atom { text: String, class: &'static str },
-}
 
 const fn class_name(class: TokenClass) -> &'static str {
     match class {
@@ -24,39 +18,57 @@ const fn class_name(class: TokenClass) -> &'static str {
     }
 }
 
-#[must_use]
-pub fn layout_from_tokens(tokens: &[DisplayToken]) -> MathLayout {
-    MathLayout::Row(
-        tokens
-            .iter()
-            .map(|token| MathLayout::Atom {
-                text: token.text.clone(),
-                class: class_name(token.class),
-            })
-            .collect(),
-    )
-}
-
 #[component]
-pub fn ExpressionDisplay(tokens: Vec<DisplayToken>) -> Element {
-    let layout = layout_from_tokens(&tokens);
+pub fn ExpressionDisplay(notation: Notation, #[props(default)] editable: bool) -> Element {
     rsx! {
-        LayoutNode { layout }
+        span { class: "math-row",
+            LayoutNode { node: notation, editable }
+        }
     }
 }
 
 #[component]
-fn LayoutNode(layout: MathLayout) -> Element {
-    match layout {
-        MathLayout::Row(children) => rsx! {
-            span { class: "math-row",
+fn LayoutNode(node: Notation, editable: bool) -> Element {
+    let session = use_context::<SessionState>();
+    match node {
+        Notation::Caret => rsx! { span { class: "caret" } },
+        Notation::Text { text, class, span } => {
+            let css = class_name(class);
+            if editable {
+                rsx! {
+                    span {
+                        class: "math-atom {css} is-tappable",
+                        onclick: move |event| {
+                            event.stop_propagation();
+                            session.set_cursor(span.start);
+                        },
+                        "{text}"
+                    }
+                }
+            } else {
+                rsx! { span { class: "math-atom {css}", "{text}" } }
+            }
+        }
+        Notation::Row(children) => rsx! {
+            span { class: "math-group",
                 for (index, child) in children.into_iter().enumerate() {
-                    LayoutNode { key: "{index}", layout: child }
+                    LayoutNode { key: "{index}", node: child, editable }
                 }
             }
         },
-        MathLayout::Atom { text, class } => rsx! {
-            span { class: "math-atom {class}", "{text}" }
+        Notation::Fraction {
+            numerator,
+            denominator,
+        } => rsx! {
+            span { class: "math-frac",
+                span { class: "math-frac-num",
+                    LayoutNode { node: *numerator, editable }
+                }
+                span { class: "math-frac-bar" }
+                span { class: "math-frac-den",
+                    LayoutNode { node: *denominator, editable }
+                }
+            }
         },
     }
 }

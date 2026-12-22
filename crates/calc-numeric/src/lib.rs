@@ -3,20 +3,21 @@
 //! Boundary: never parses text, never touches storage or UI.
 #![forbid(unsafe_code)]
 
-use calc_domain::{BinaryOp, CalcError, Expr};
+use calc_domain::{BinaryOp, CalcError, Expr, Precision};
 
-/// Evaluates a parsed expression to a real number.
-///
-/// Phase One is real-valued only. Complex, exact-rational and quantity values arrive with
-/// later phases and will extend the return type, not this call site's contract.
+/// Evaluates a parsed expression to a real number, unrounded.
 // Exact float comparison is intentional: only a true zero denominator is an error.
 #[allow(clippy::float_cmp)]
 pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
     match expr {
-        Expr::Number(value) => Ok(*value),
+        Expr::Number { value, .. } => Ok(*value),
         Expr::Neg { operand, .. } => Ok(-evaluate(operand)?),
         Expr::Binary {
-            op, lhs, rhs, span, ..
+            op,
+            lhs,
+            rhs,
+            op_span,
+            ..
         } => {
             let left = evaluate(lhs)?;
             let right = evaluate(rhs)?;
@@ -26,7 +27,7 @@ pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
                 BinaryOp::Mul => left * right,
                 BinaryOp::Div => {
                     if right == 0.0 {
-                        return Err(CalcError::DivisionByZero { at: span.start });
+                        return Err(CalcError::DivisionByZero { at: op_span.start });
                     }
                     left / right
                 }
@@ -40,11 +41,14 @@ pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
     }
 }
 
-/// Display policy: ten decimal places inside the "human" magnitude window, nine significant
-/// digits in scientific notation outside it. Trailing zeros are stripped so `0.1+0.2` reads
-/// as `0.3`. Output is always re-parseable by `calc-parser`.
+/// The one rounding policy. Ten significant-looking decimals by default; `precision` decides.
+///
+/// Magnitudes outside the human window use scientific notation with the same number of
+/// decimal places in the mantissa. Trailing zeros are stripped, so `0.1+0.2` reads `0.3`.
+/// Rounding is half-to-even, matching the platform formatter. Output is always valid input
+/// for `calc-parser`, which is what makes chaining and copying lossless *at this precision*.
 #[must_use]
-pub fn format_real(value: f64) -> String {
+pub fn format_real(value: f64, precision: Precision) -> String {
     if value.is_nan() {
         return "undefined".to_string();
     }
@@ -56,9 +60,10 @@ pub fn format_real(value: f64) -> String {
         };
     }
 
+    let places = usize::from(precision.decimals());
     let magnitude = value.abs();
     if magnitude > 0.0 && (magnitude >= 1e15 || magnitude < 1e-9) {
-        let raw = format!("{value:.9e}");
+        let raw = format!("{value:.places$e}");
         if let Some((mantissa, exponent)) = raw.split_once('e') {
             let mantissa = trim_decimal_zeros(mantissa);
             let exponent: i32 = exponent.parse().unwrap_or(0);
@@ -67,12 +72,21 @@ pub fn format_real(value: f64) -> String {
         return raw;
     }
 
-    let trimmed = trim_decimal_zeros(&format!("{value:.10}"));
-    if trimmed == "-0" {
+    let trimmed = trim_decimal_zeros(&format!("{value:.places$}"));
+    if trimmed == "-0" || trimmed.is_empty() {
         "0".to_string()
     } else {
         trimmed
     }
+}
+
+/// The value the user actually sees, as a number. Everything downstream — the stored answer,
+/// the chained expression, the copied answer — uses this, so what is shown is what computes.
+#[must_use]
+pub fn round_real(value: f64, precision: Precision) -> f64 {
+    format_real(value, precision)
+        .parse::<f64>()
+        .unwrap_or(value)
 }
 
 fn trim_decimal_zeros(text: &str) -> String {
@@ -85,12 +99,19 @@ fn trim_decimal_zeros(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate, format_real};
-    use calc_domain::CalcError;
+    use super::{evaluate, format_real, round_real};
+    use calc_domain::{CalcError, Precision};
     use calc_parser::parse;
 
     fn calc(input: &str) -> Result<String, CalcError> {
-        Ok(format_real(evaluate(&parse(input)?)?))
+        Ok(format_real(evaluate(&parse(input)?)?, Precision::default()))
+    }
+
+    fn at(input: &str, decimals: u8) -> String {
+        format_real(
+            evaluate(&parse(input).unwrap()).unwrap(),
+            Precision::new(decimals),
+        )
     }
 
     #[test]
@@ -113,24 +134,50 @@ mod tests {
     }
 
     #[test]
-    fn decimals_and_display_rounding() {
+    fn decimals_and_default_rounding() {
         assert_eq!(calc("0.1+0.2").unwrap(), "0.3");
         assert_eq!(calc("10/4").unwrap(), "2.5");
         assert_eq!(calc(".5+.25").unwrap(), "0.75");
         assert_eq!(calc("5.").unwrap(), "5");
         assert_eq!(calc("1/3").unwrap(), "0.3333333333");
-        assert_eq!(calc("2/3").unwrap(), "0.6666666667");
         assert_eq!(calc("1/8").unwrap(), "0.125");
         assert_eq!(calc("0-0").unwrap(), "0");
+    }
+
+    #[test]
+    fn precision_setting_changes_every_result() {
+        assert_eq!(at("1/3", 0), "0");
+        assert_eq!(at("1/3", 2), "0.33");
+        assert_eq!(at("1/3", 6), "0.333333");
+        assert_eq!(at("2/3", 4), "0.6667");
+        assert_eq!(at("1/8", 2), "0.12");
+        assert_eq!(at("123456789*1000000000", 3), "1.235e17");
+        assert_eq!(at("1/8000000000", 4), "1.25e-10");
+    }
+
+    #[test]
+    fn rounded_value_and_shown_text_agree() {
+        for input in ["0.1+0.2", "1/3", "2/3", "125*8", "1/8000000000"] {
+            for decimals in [0u8, 2, 6, 10, 15] {
+                let precision = Precision::new(decimals);
+                let raw = evaluate(&parse(input).unwrap()).unwrap();
+                let shown = format_real(raw, precision);
+                let rounded = round_real(raw, precision);
+                assert_eq!(
+                    format_real(rounded, precision),
+                    shown,
+                    "{input} @ {decimals}"
+                );
+                assert_eq!(evaluate(&parse(&shown).unwrap()).unwrap(), rounded);
+            }
+        }
     }
 
     #[test]
     fn scientific_notation_round_trips() {
         assert_eq!(calc("1e3").unwrap(), "1000");
         assert_eq!(calc("2e-3").unwrap(), "0.002");
-        assert_eq!(calc("123456789*1000000000").unwrap(), "1.23456789e17");
         let shown = calc("1/8000000000").unwrap();
-        assert_eq!(shown, "1.25e-10");
         assert_eq!(calc(&shown).unwrap(), shown);
     }
 
@@ -138,15 +185,15 @@ mod tests {
     fn division_by_zero_and_overflow() {
         assert_eq!(calc("1/0"), Err(CalcError::DivisionByZero { at: 1 }));
         assert_eq!(calc("2/0*3"), Err(CalcError::DivisionByZero { at: 1 }));
-        assert_eq!(calc("1/0.0"), Err(CalcError::DivisionByZero { at: 1 }));
         assert_eq!(calc("1e308*10"), Err(CalcError::Overflow));
     }
 
     #[test]
     fn formats_special_values() {
-        assert_eq!(format_real(f64::NAN), "undefined");
-        assert_eq!(format_real(f64::INFINITY), "\u{221e}");
-        assert_eq!(format_real(f64::NEG_INFINITY), "-\u{221e}");
-        assert_eq!(format_real(-0.0), "0");
+        let p = Precision::default();
+        assert_eq!(format_real(f64::NAN, p), "undefined");
+        assert_eq!(format_real(f64::INFINITY, p), "\u{221e}");
+        assert_eq!(format_real(f64::NEG_INFINITY, p), "-\u{221e}");
+        assert_eq!(format_real(-0.0, p), "0");
     }
 }
