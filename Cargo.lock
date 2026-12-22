@@ -313,12 +313,16 @@ dependencies = [
 [[package]]
 name = "calc-integration-tests"
 version = "0.1.0"
+dependencies = [
+ "calc-application",
+]
 
 [[package]]
 name = "calc-numeric"
 version = "0.1.0"
 dependencies = [
  "calc-domain",
+ "calc-parser",
  "calc-units",
  "num-complex",
  "thiserror 2.0.21",

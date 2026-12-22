@@ -12,7 +12,8 @@ calc-units  = { workspace = true }
 num-complex = { workspace = true }
 thiserror   = { workspace = true }
 
-# P1 dev-deps: approx, insta.
+[dev-dependencies]
+calc-parser = { workspace = true }
 
 [lints]
 workspace = true
