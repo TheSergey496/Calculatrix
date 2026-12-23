@@ -115,12 +115,13 @@ pub fn parse(input: &str) -> Result<Expr, CalcError> {
     parse_with(input, false)
 }
 
-/// Display-tolerant parse: identical to [`parse`] except that a *missing operand at the end of
-/// the input* becomes [`Expr::Hole`] instead of an error. This lets the notation tree render a
-/// freshly typed `/` as a real fraction with an empty denominator while the user is still
-/// typing. Every other diagnostic (unmatched parens, malformed numbers, trailing tokens,
-/// unknown characters) is unchanged, and evaluation always uses the strict [`parse`], so the
-/// mathematical meaning of complete input is untouched.
+/// Display-tolerant parse: identical to [`parse`] except that a *missing operand* becomes
+/// [`Expr::Hole`] instead of an error, so the notation tree can render a freshly typed `/` as a
+/// real fraction with an empty denominator while the user is still typing. A missing operand is
+/// tolerated at the end of input and immediately before a closing parenthesis (an empty slot
+/// inside a group being edited). Every other diagnostic (unmatched parens, malformed numbers,
+/// trailing tokens, unknown characters) is unchanged, and evaluation always uses the strict
+/// [`parse`], so the mathematical meaning of complete input is untouched.
 pub fn parse_incomplete(input: &str) -> Result<Expr, CalcError> {
     parse_with(input, true)
 }
@@ -230,7 +231,19 @@ impl Parser<'_> {
                 // parentheses the user typed are preserved on screen.
                 inner.widened(Span::new(at, close.end))
             }
-            TokenKind::CloseParen => return Err(CalcError::UnmatchedParen { at }),
+            TokenKind::CloseParen => {
+                if self.tolerant {
+                    // Display tolerance: a missing operand right before `)` (e.g. an empty
+                    // denominator being edited, or a fresh nested fraction `(/)`) becomes an
+                    // empty slot. The `)` is left unconsumed for the enclosing group; a stray
+                    // `)` at top level is still rejected by the trailing-token check above.
+                    Expr::Hole {
+                        span: Span::new(at, at),
+                    }
+                } else {
+                    return Err(CalcError::UnmatchedParen { at });
+                }
+            }
             // Display tolerance: a division with no left operand yet ("/8") gets an empty
             // numerator slot. The slash is left for the infix loop to consume.
             TokenKind::Slash if self.tolerant => Expr::Hole {
@@ -446,5 +459,48 @@ mod tests {
         );
         // Complete input parses identically to the strict parser.
         assert_eq!(parse_incomplete("2+3*4").unwrap(), parse("2+3*4").unwrap());
+    }
+
+    #[test]
+    fn incomplete_parse_fills_a_missing_operand_before_a_close_paren() {
+        // (2+) renders as 2 + an empty slot, not an error.
+        let expr = parse_incomplete("(2+)").unwrap();
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        // A fresh nested fraction inside parentheses: (/) is an empty fraction.
+        let expr = parse_incomplete("(/)").unwrap();
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Div,
+                ..
+            }
+        ));
+        // Multi-level nesting inside groups parses with nested holes.
+        assert!(parse_incomplete("6/(9/(/))").is_ok());
+        assert!(parse_incomplete("(6+7)/(9*8)").is_ok());
+    }
+
+    #[test]
+    fn stray_close_paren_is_still_rejected_when_tolerant() {
+        assert_eq!(
+            parse_incomplete(")"),
+            Err(CalcError::UnmatchedParen { at: 0 })
+        );
+        assert_eq!(
+            parse_incomplete("2+3)"),
+            Err(CalcError::UnmatchedParen { at: 3 })
+        );
+        assert_eq!(
+            parse_incomplete("(2+3"),
+            Err(CalcError::UnmatchedParen { at: 0 })
+        );
+        // The strict parser is unchanged: a missing operand before ')' is still an error.
+        assert_eq!(parse("(2+)"), Err(CalcError::UnmatchedParen { at: 3 }));
     }
 }

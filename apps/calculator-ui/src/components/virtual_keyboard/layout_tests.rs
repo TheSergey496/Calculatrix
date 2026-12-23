@@ -1,4 +1,6 @@
-//! Structural guarantees for the persistent shared row and the per-mode key tables.
+//! Structural guarantees for the persistent shared row, the per-mode key tables, and the drag
+//! outline overlay. The outline checks are static (CSS + component source) because there is no
+//! DOM test harness in this workspace; they guard the layering and pointer-event regressions.
 
 use super::{basic, calculus, equations, matrices, shared_row::SHARED_ROW};
 use crate::components::key_button::{KeyAction, KeySpec};

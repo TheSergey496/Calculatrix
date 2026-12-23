@@ -8,6 +8,12 @@ use calc_application::{
 const LIMIT: usize = 200;
 const P: Precision = Precision::DEFAULT;
 
+/// `evaluate` rounds to `P` (10 decimal places by default). A non-terminating exact value can
+/// therefore differ from the rounded result by up to half a unit in the last place (5e-11).
+/// This tolerance absorbs that rounding plus float slack, while staying far below any real
+/// arithmetic/precedence mistake. Exact/terminating values still compare within `f64::EPSILON`.
+const ROUNDING_TOL: f64 = 1e-9;
+
 fn flatten(node: &Notation, out: &mut String) {
     match node {
         Notation::Text { text, .. } => out.push_str(text),
@@ -35,6 +41,16 @@ fn rendered(node: &Notation) -> String {
     let mut out = String::new();
     flatten(node, &mut out);
     out
+}
+
+/// Compare the rounded `evaluate` result against an exact value, allowing for the default
+/// precision's rounding (see `ROUNDING_TOL`).
+fn assert_value(input: &str, exact: f64) {
+    let actual = evaluate(input, P).unwrap();
+    assert!(
+        (actual - exact).abs() < ROUNDING_TOL,
+        "{input:?}: got {actual}, exact {exact}"
+    );
 }
 
 #[test]
@@ -169,6 +185,7 @@ fn fractions_render_vertically_for_short_and_long_operands() {
         "(123456+7)/(89*10)"
     );
     assert_eq!(rendered(&notation("1/2/3")), "((1)/(2))/(3)");
+    // Expected value is already rounded to the default precision; 1e-8 covers it.
     assert!((evaluate("(123456+7)/(89*10)", P).unwrap() - 138.722_471_910_1).abs() < 1e-8);
 }
 
@@ -199,4 +216,82 @@ fn cursor_traverses_every_fraction_position_and_can_leave() {
         buffer.move_left();
     }
     assert!(buffer.at_start());
+}
+
+#[test]
+fn fractions_hold_full_expressions_in_both_regions() {
+    assert_value("(6+7)/(9*8)", 13.0 / 72.0);
+    assert_value("6/(9+3)", 0.5);
+    assert_value("(6+7)/9", 13.0 / 9.0);
+    assert_value("6/(9*8)", 1.0 / 12.0);
+    assert_value("((6+7)*3)/(9*(8-2))", 39.0 / 54.0);
+    // Grouping parens are stripped for display only; the fraction stays vertical.
+    assert_eq!(rendered(&notation("(6+7)/(9*8)")), "(6+7)/(9*8)");
+    assert_eq!(rendered(&notation("6/(9+3)")), "(6)/(9+3)");
+}
+
+#[test]
+fn editing_a_fraction_grows_its_regions_without_recreating_it() {
+    let mut buffer = InputBuffer::new();
+    buffer.insert("6");
+    buffer.insert("/");
+    buffer.insert("9");
+    assert_eq!(buffer.text(), "6/9");
+    // Grow the numerator: 6 -> 6+7.
+    buffer.set_cursor(1);
+    buffer.insert("+");
+    buffer.insert("7");
+    assert_eq!(buffer.text(), "(6+7)/9");
+    // Grow the denominator: 9 -> 9*8.
+    buffer.set_cursor(7);
+    buffer.insert("*");
+    buffer.insert("8");
+    assert_eq!(buffer.text(), "(6+7)/(9*8)");
+    assert_eq!(rendered(&notation(buffer.text())), "(6+7)/(9*8)");
+    let mut history = Vec::new();
+    submit(&mut buffer, &mut history, LIMIT, P);
+    // The submitted answer is the rounded display text; allow for that rounding.
+    assert!((buffer.text().parse::<f64>().unwrap() - 13.0 / 72.0).abs() < ROUNDING_TOL);
+    assert!(!history[0].outcome.is_error());
+}
+
+#[test]
+fn nested_fractions_evaluate_and_keep_their_structure() {
+    assert_value("6/(9/(1/2))", 1.0 / 3.0);
+    assert_eq!(rendered(&notation("6/(9/(1/2))")), "(6)/((9)/((1)/(2)))");
+    // A nested fraction created inside the numerator of an existing fraction.
+    assert_eq!(rendered(&notation("6//9")), "((6)/())/(9)");
+    // A nested fraction created inside the denominator.
+    assert_eq!(rendered(&notation("6/(9/)")), "(6)/((9)/())");
+}
+
+#[test]
+fn nested_division_by_zero_is_still_an_error() {
+    assert!(evaluate("6/(9*0)", P).is_err());
+    assert!(evaluate("(6+7)/0", P).is_err());
+    assert!(evaluate("6/(9/(1/0))", P).is_err());
+}
+
+#[test]
+fn edited_fraction_text_round_trips() {
+    let mut buffer = InputBuffer::new();
+    buffer.insert("6");
+    buffer.insert("/");
+    buffer.insert("9");
+    buffer.set_cursor(1);
+    buffer.insert("+7");
+    buffer.set_cursor(7);
+    buffer.insert("*8");
+    let text = buffer.text().to_string();
+    assert_eq!(text, "(6+7)/(9*8)");
+
+    // The source text is the serialization: loading it back preserves structure and value.
+    let mut other = InputBuffer::new();
+    other.replace(&text);
+    assert_eq!(other.text(), text);
+    assert_eq!(
+        rendered(&notation(&text)),
+        rendered(&notation(other.text()))
+    );
+    assert_value(&text, 13.0 / 72.0);
 }

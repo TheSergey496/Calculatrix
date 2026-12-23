@@ -285,9 +285,12 @@ impl InputBuffer {
         if self.settled && starts_number {
             self.text.clear();
             self.cursor = 0;
+            self.edge = None;
         }
-        self.text.insert_str(self.cursor, text);
-        self.cursor += text.len();
+        let (next, cursor) =
+            insert_preserving_fractions(&self.text, self.cursor, self.edge.as_ref(), text);
+        self.text = next;
+        self.cursor = cursor;
         self.settled = false;
         self.snap_offset();
     }
@@ -359,6 +362,190 @@ fn is_plain_number(text: &str) -> bool {
         && text.chars().filter(|&c| c == '.').count() <= 1
 }
 
+/// Which operand of a fraction an edit belongs to.
+#[derive(Clone, Copy, Debug)]
+enum FractionSide {
+    Numerator,
+    Denominator,
+}
+
+/// A fraction operand region located by the tolerant parse: which slash, which side, and the
+/// operand's source span exactly as the parser bound it (including any grouping parentheses).
+/// Edits consult this so an operator typed inside a numerator/denominator stays inside it.
+#[derive(Clone, Copy, Debug)]
+struct FractionRegion {
+    slash: usize,
+    side: FractionSide,
+    span: Span,
+}
+
+/// The innermost fraction operand region containing `offset`. `exclude_slash` skips the fraction
+/// the caret explicitly sits outside of (an edge cursor), so typing on a fraction's outside edge
+/// edits the surrounding expression rather than the fraction's interior.
+fn innermost_region(
+    expr: &Expr,
+    offset: usize,
+    exclude_slash: Option<usize>,
+) -> Option<FractionRegion> {
+    match expr {
+        Expr::Neg { operand, .. } => innermost_region(operand, offset, exclude_slash),
+        Expr::Binary {
+            op,
+            lhs,
+            rhs,
+            op_span,
+            ..
+        } => {
+            if *op == BinaryOp::Div && exclude_slash == Some(op_span.start) {
+                return None;
+            }
+            if let Some(inner) = innermost_region(lhs, offset, exclude_slash)
+                .or_else(|| innermost_region(rhs, offset, exclude_slash))
+            {
+                return Some(inner);
+            }
+            if *op != BinaryOp::Div {
+                return None;
+            }
+            let left = lhs.span();
+            let right = rhs.span();
+            if left.start <= offset && offset <= left.end {
+                Some(FractionRegion {
+                    slash: op_span.start,
+                    side: FractionSide::Numerator,
+                    span: left,
+                })
+            } else if right.start <= offset && offset <= right.end {
+                Some(FractionRegion {
+                    slash: op_span.start,
+                    side: FractionSide::Denominator,
+                    span: right,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The division node whose `/` sits at `slash`, if the tolerant parse still contains it.
+fn find_div(expr: &Expr, slash: usize) -> Option<&Expr> {
+    match expr {
+        Expr::Binary {
+            op,
+            lhs,
+            rhs,
+            op_span,
+            ..
+        } => {
+            if *op == BinaryOp::Div && op_span.start == slash {
+                return Some(expr);
+            }
+            find_div(lhs, slash).or_else(|| find_div(rhs, slash))
+        }
+        Expr::Neg { operand, .. } => find_div(operand, slash),
+        _ => None,
+    }
+}
+
+/// The slash offset of the fraction an edge cursor points at, resolved through the notation tree
+/// by the edge's child path. Used to exclude that fraction from region membership.
+fn edge_slash(text: &str, edge: &FractionEdge) -> Option<usize> {
+    let root = notation(text);
+    let mut node = &root;
+    for &index in &edge.path {
+        node = match node {
+            Notation::Row(parts) => parts.get(index)?,
+            Notation::Fraction {
+                numerator,
+                denominator,
+                ..
+            } => match index {
+                0 => numerator,
+                1 => denominator,
+                _ => return None,
+            },
+            _ => return None,
+        };
+    }
+    match node {
+        Notation::Fraction { slash, .. } => Some(*slash),
+        _ => None,
+    }
+}
+
+/// Where an original byte offset lands after a set of pure insertions `(at, inserted_text)`.
+fn mapped_index(index: usize, insertions: &[(usize, &str)]) -> usize {
+    index
+        + insertions
+            .iter()
+            .filter(|(at, _)| *at <= index)
+            .map(|(_, inserted)| inserted.len())
+            .sum::<usize>()
+}
+
+/// Whether the edited text still contains the same fraction with the edited operand covering its
+/// original content plus the insertion. This is the structure-preservation check: if it fails,
+/// the operator would escape the region and the region must be grouped instead.
+fn region_preserved(region: FractionRegion, after: &str, insertions: &[(usize, &str)]) -> bool {
+    let Ok(expr) = calc_parser::parse_incomplete(after) else {
+        return false;
+    };
+    let Some(Expr::Binary { lhs, rhs, .. }) =
+        find_div(&expr, mapped_index(region.slash, insertions))
+    else {
+        return false;
+    };
+    let operand = match region.side {
+        FractionSide::Numerator => lhs.span(),
+        FractionSide::Denominator => rhs.span(),
+    };
+    let start = mapped_index(region.span.start, insertions);
+    let end = mapped_index(region.span.end, insertions);
+    operand.start <= start && end <= operand.end
+}
+
+/// Insert `text` at `cursor` while keeping the fraction region under the caret intact. A plain
+/// insertion is used whenever it preserves the region (or there is no region). Otherwise the
+/// region is wrapped in grouping parentheses so the new operator stays inside the numerator or
+/// denominator instead of re-binding outside the fraction. Returns the new text and caret offset.
+fn insert_preserving_fractions(
+    source: &str,
+    cursor: usize,
+    edge: Option<&FractionEdge>,
+    text: &str,
+) -> (String, usize) {
+    let plain = format!("{}{text}{}", &source[..cursor], &source[cursor..]);
+    let plain_cursor = cursor + text.len();
+    if !text.contains(['+', '-', '*', '/']) {
+        return (plain, plain_cursor);
+    }
+    let Ok(before) = calc_parser::parse_incomplete(source) else {
+        return (plain, plain_cursor);
+    };
+    let exclude = edge.and_then(|e| edge_slash(source, e));
+    let Some(region) = innermost_region(&before, cursor, exclude) else {
+        return (plain, plain_cursor);
+    };
+    if region_preserved(region, &plain, &[(cursor, text)]) {
+        return (plain, plain_cursor);
+    }
+    let a = region.span.start;
+    let b = region.span.end;
+    let wrapped = format!(
+        "{}({}{text}{}){}",
+        &source[..a],
+        &source[a..cursor],
+        &source[cursor..b],
+        &source[b..]
+    );
+    if region_preserved(region, &wrapped, &[(a, "("), (cursor, text), (b, ")")]) {
+        return (wrapped, cursor + 1 + text.len());
+    }
+    (plain, plain_cursor)
+}
+
 /// The single evaluation entry point, rounded to the configured precision (strict parse).
 pub fn evaluate(input: &str, precision: Precision) -> Result<f64, CalcError> {
     let raw = calc_numeric::evaluate(&calc_parser::parse(input)?)?;
@@ -424,7 +611,7 @@ pub fn editable_notation(input: &str, cursor: usize) -> Notation {
 #[must_use]
 pub fn editable_notation_at(input: &str, caret: &Cursor) -> Notation {
     let mut placed = false;
-    let node = explode(notation(input), caret, &mut placed, &[]);
+    let node = explode(notation(input), caret, &mut placed, &[], false);
     if placed {
         node
     } else {
@@ -438,7 +625,26 @@ fn child_path(path: &[usize], index: usize) -> Vec<usize> {
     next
 }
 
-fn explode(node: Notation, caret: &Cursor, placed: &mut bool, path: &[usize]) -> Notation {
+/// Whether `child` ends exactly where the next sibling fraction begins. At that junction the
+/// fraction owns the boundary (its before-edge and numerator start), so the preceding text must
+/// not also emit/claim it — otherwise the numerator's first interior slot collapses into the
+/// outside "before fraction" position.
+fn ends_at_next_fraction(children: &[Notation], index: usize) -> bool {
+    let next_start = children.get(index + 1).and_then(|node| match node {
+        Notation::Fraction { span, .. } => Some(span.start),
+        _ => None,
+    });
+    let child_end = notation_span(&children[index]).map(|span| span.end);
+    matches!((next_start, child_end), (Some(start), Some(end)) if start == end)
+}
+
+fn explode(
+    node: Notation,
+    caret: &Cursor,
+    placed: &mut bool,
+    path: &[usize],
+    suppress_end: bool,
+) -> Notation {
     match node {
         Notation::Text { text, class, span } => {
             let mut parts = Vec::new();
@@ -463,17 +669,35 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, path: &[usize]) ->
                 });
                 offset = next;
             }
-            if !*placed && caret.edge.is_none() && caret.offset <= offset {
+            if !*placed && !suppress_end && caret.edge.is_none() && caret.offset <= offset {
                 parts.push(Notation::Caret);
                 *placed = true;
             }
             row(parts)
         }
-        Notation::Row(children) => row(children
-            .into_iter()
-            .enumerate()
-            .map(|(index, child)| explode(child, caret, placed, &child_path(path, index)))
-            .collect()),
+        Notation::Row(children) => {
+            let suppress: Vec<bool> = children
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    ends_at_next_fraction(&children, index)
+                        || (suppress_end && index + 1 == children.len())
+                })
+                .collect();
+            row(children
+                .into_iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    explode(
+                        child,
+                        caret,
+                        placed,
+                        &child_path(path, index),
+                        suppress[index],
+                    )
+                })
+                .collect())
+        }
         Notation::Fraction {
             numerator,
             denominator,
@@ -488,8 +712,8 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, path: &[usize]) ->
                 && edge.path == path
             {
                 let fraction = Notation::Fraction {
-                    numerator: Box::new(explode(*numerator, caret, placed, &num_path)),
-                    denominator: Box::new(explode(*denominator, caret, placed, &den_path)),
+                    numerator: Box::new(explode(*numerator, caret, placed, &num_path, false)),
+                    denominator: Box::new(explode(*denominator, caret, placed, &den_path, false)),
                     span,
                     slash,
                 };
@@ -499,8 +723,8 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, path: &[usize]) ->
                     EdgeSide::After => row(vec![fraction, Notation::Caret]),
                 };
             }
-            let mut num = explode(*numerator, caret, placed, &num_path);
-            let mut den = explode(*denominator, caret, placed, &den_path);
+            let mut num = explode(*numerator, caret, placed, &num_path, false);
+            let mut den = explode(*denominator, caret, placed, &den_path, false);
             // Interior offsets on invisible grouping syntax / the bar map to the nearest
             // content boundary on the correct side of the slash.
             if !*placed
@@ -573,24 +797,36 @@ fn lower(expr: &Expr, source: &str) -> Notation {
 /// Drop parentheses that wrap the *whole* child and are made redundant by the fraction bar.
 /// The source text keeps them (evaluation/precedence unchanged); only display leaves are
 /// removed. Necessary inner parentheses are preserved.
-fn strip_grouping(node: Notation, source: &str) -> Notation {
-    let mut node = node;
-    while let Some(span) = notation_span(&node) {
+///
+/// Only a `Row` can carry strippable grouping parens. A bare `Fraction`/`Text` keeps its full
+/// (paren-covered) span, so it must terminate the loop rather than be re-checked — otherwise a
+/// parenthesized fraction operand such as `(5*6)/` would loop forever.
+fn strip_grouping(mut node: Notation, source: &str) -> Notation {
+    while let Notation::Row(parts) = &node {
+        if parts.len() < 2 {
+            break;
+        }
+        let first_is_open =
+            matches!(parts.first(), Some(Notation::Text { text, .. }) if text == "(");
+        let last_is_close =
+            matches!(parts.last(), Some(Notation::Text { text, .. }) if text == ")");
+        if !first_is_open || !last_is_close {
+            break;
+        }
+        let Some(span) = notation_span(&node) else {
+            break;
+        };
         if span.end <= span.start + 1 {
             break;
         }
         let text = &source[span.start..span.end];
-        if !text.starts_with('(') || !text.ends_with(')') || !outer_parens_match(text) {
+        if !outer_parens_match(text) {
             break;
         }
-        node = match node {
-            Notation::Row(mut parts) if parts.len() >= 2 => {
-                parts.remove(0);
-                parts.pop();
-                row(parts)
-            }
-            other => other,
-        };
+        let mut stripped = parts.clone();
+        stripped.remove(0);
+        stripped.pop();
+        node = row(stripped);
     }
     node
 }
@@ -683,6 +919,10 @@ fn insertion_positions(text: &str) -> Vec<Cursor> {
 }
 
 fn collect_positions(node: &Notation, path: &[usize], out: &mut Vec<Cursor>) {
+    collect_positions_inner(node, path, out, false);
+}
+
+fn collect_positions_inner(node: &Notation, path: &[usize], out: &mut Vec<Cursor>, skip_end: bool) {
     match node {
         Notation::Text { text, span, .. } => {
             if text.is_empty() {
@@ -693,12 +933,16 @@ fn collect_positions(node: &Notation, path: &[usize], out: &mut Vec<Cursor>) {
             out.push(Cursor::at(offset));
             for ch in text.chars() {
                 offset += ch.len_utf8();
-                out.push(Cursor::at(offset));
+                if offset < span.end || !skip_end {
+                    out.push(Cursor::at(offset));
+                }
             }
         }
         Notation::Row(parts) => {
             for (index, child) in parts.iter().enumerate() {
-                collect_positions(child, &child_path(path, index), out);
+                let skip =
+                    ends_at_next_fraction(parts, index) || (skip_end && index + 1 == parts.len());
+                collect_positions_inner(child, &child_path(path, index), out, skip);
             }
         }
         Notation::Fraction {
@@ -714,8 +958,8 @@ fn collect_positions(node: &Notation, path: &[usize], out: &mut Vec<Cursor>) {
                     side: EdgeSide::Before,
                 }),
             });
-            collect_positions(numerator, &child_path(path, 0), out);
-            collect_positions(denominator, &child_path(path, 1), out);
+            collect_positions_inner(numerator, &child_path(path, 0), out, false);
+            collect_positions_inner(denominator, &child_path(path, 1), out, false);
             out.push(Cursor {
                 offset: span.end,
                 edge: Some(FractionEdge {
@@ -835,9 +1079,9 @@ pub fn recall_result(history: &[HistoryEntry], index: usize, buffer: &mut InputB
 #[cfg(test)]
 mod tests {
     use super::{
-        EdgeSide, HistoryEntry, InputBuffer, Notation, Outcome, Precision, display_tokens,
-        edge_after, edge_before, editable_notation, evaluate, insertion_positions, notation,
-        recall, recall_result, submit,
+        Cursor, EdgeSide, HistoryEntry, InputBuffer, Notation, Outcome, Precision, display_tokens,
+        edge_after, edge_before, editable_notation, editable_notation_at, evaluate,
+        insertion_positions, notation, recall, recall_result, submit,
     };
 
     const LIMIT: usize = 200;
@@ -876,6 +1120,23 @@ mod tests {
         let mut out = String::new();
         flatten(&editable_notation(input, cursor), &mut out);
         out
+    }
+
+    fn caret_at_pos(input: &str, caret: &Cursor) -> String {
+        let mut out = String::new();
+        flatten(&editable_notation_at(input, caret), &mut out);
+        out
+    }
+
+    /// `evaluate` rounds to `precision`, so compare against the exact value rounded the same
+    /// way (the crate's single rounding policy), not against the unrounded rational.
+    fn assert_value(input: &str, exact: f64, precision: Precision) {
+        let actual = evaluate(input, precision).unwrap();
+        let expected = calc_numeric::round_real(exact, precision);
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{input:?}: got {actual}, expected {expected} (exact {exact})"
+        );
     }
 
     #[test]
@@ -938,8 +1199,8 @@ mod tests {
         assert_eq!(rendered("(2+3)/4"), "(2+3)/(4)");
         assert_eq!(rendered("((2+3)*4)/"), "((2+3)*4)/()");
         assert_eq!(rendered("(12+3)/(4*5)"), "(12+3)/(4*5)");
-        assert!((evaluate("(2+3)/4", P).unwrap() - 1.25).abs() < f64::EPSILON);
-        assert!((evaluate("((2+3)*4)/5", P).unwrap() - 4.0).abs() < f64::EPSILON);
+        assert_value("(2+3)/4", 1.25, P);
+        assert_value("((2+3)*4)/5", 4.0, P);
     }
 
     #[test]
@@ -992,6 +1253,26 @@ mod tests {
         assert_eq!(buffer.caret().edge.unwrap().side, EdgeSide::After);
         buffer.move_left();
         assert!(buffer.caret().edge.is_none());
+    }
+
+    #[test]
+    fn numerator_start_caret_is_distinct_from_before_fraction_when_preceded_by_text() {
+        let input = "1 + 33/66";
+        // Both land on offset 4, but one is outside the fraction and one is inside the numerator.
+        let before = edge_before(input, 4);
+        assert_eq!(before.edge.as_ref().unwrap().side, EdgeSide::Before);
+        let inside = Cursor::at(4);
+        assert_ne!(before, inside);
+
+        // Inside the numerator (before the first 3) vs before the whole fraction.
+        assert_eq!(caret_at(input, 4), "1 + (|33)/(66)");
+        assert_eq!(caret_at_pos(input, &before), "1 + |(33)/(66)");
+
+        // Navigation visits the before-edge, then the numerator start, in that order.
+        let positions = insertion_positions(input);
+        let idx_before = positions.iter().position(|c| *c == before).unwrap();
+        let idx_inside = positions.iter().position(|c| *c == inside).unwrap();
+        assert_eq!(idx_inside, idx_before + 1);
     }
 
     #[test]
@@ -1125,6 +1406,233 @@ mod tests {
         assert_eq!(rendered("125/8"), "(125)/(8)");
         assert_eq!(rendered("12+3/45"), "12+(3)/(45)");
         assert_eq!(rendered("1/2/3"), "((1)/(2))/(3)");
-        assert!((evaluate("125/8", P).unwrap() - 15.625).abs() < f64::EPSILON);
+        assert_value("125/8", 15.625, P);
+    }
+
+    // ---- full expression editing inside fractions -----------------------------------------
+
+    #[test]
+    fn operator_inserted_into_an_existing_numerator_stays_inside() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/9");
+        buffer.set_cursor(1); // end of numerator
+        buffer.insert("+");
+        assert_eq!(buffer.text(), "(6+)/9");
+        buffer.insert("7");
+        assert_eq!(buffer.text(), "(6+7)/9");
+        assert_eq!(rendered(buffer.text()), "(6+7)/(9)");
+    }
+
+    #[test]
+    fn operator_inserted_into_an_existing_denominator_stays_inside() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/9");
+        buffer.set_cursor(3); // end of denominator
+        buffer.insert("*");
+        assert_eq!(buffer.text(), "6/(9*)");
+        buffer.insert("8");
+        assert_eq!(buffer.text(), "6/(9*8)");
+        assert_eq!(rendered(buffer.text()), "(6)/(9*8)");
+    }
+
+    #[test]
+    fn the_requested_six_over_nine_edit_flow() {
+        let mut buffer = InputBuffer::new();
+        buffer.insert("6");
+        buffer.insert("/");
+        buffer.insert("9");
+        assert_eq!(buffer.text(), "6/9");
+        buffer.set_cursor(1);
+        buffer.insert("+");
+        buffer.insert("7");
+        buffer.set_cursor(7);
+        buffer.insert("*");
+        buffer.insert("8");
+        assert_eq!(buffer.text(), "(6+7)/(9*8)");
+        assert_value(buffer.text(), 13.0 / 72.0, P);
+    }
+
+    #[test]
+    fn editing_beginning_middle_and_end_of_both_regions() {
+        // Beginning of the numerator: unary minus stays inside.
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/9");
+        buffer.set_cursor(0);
+        buffer.insert("-");
+        assert_eq!(buffer.text(), "-6/9");
+        // Middle of the numerator.
+        let mut buffer = InputBuffer::new();
+        buffer.replace("12/9");
+        buffer.set_cursor(1);
+        buffer.insert("+");
+        assert_eq!(buffer.text(), "(1+2)/9");
+        // End of an already-parenthesized numerator: no double wrapping.
+        let mut buffer = InputBuffer::new();
+        buffer.replace("(6+7)/9");
+        buffer.set_cursor(4);
+        buffer.insert("+1");
+        assert_eq!(buffer.text(), "(6+7+1)/9");
+        // Middle of a bare denominator: splitting 98 into 9*8 stays inside the fraction.
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/98");
+        buffer.set_cursor(3); // between 9 and 8
+        buffer.insert("*");
+        assert_eq!(buffer.text(), "6/(9*8)");
+    }
+
+    #[test]
+    fn editing_one_region_preserves_the_other() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("(6+7)/(9*8)");
+        buffer.set_cursor(4); // end of numerator
+        buffer.insert("+1");
+        assert_eq!(buffer.text(), "(6+7+1)/(9*8)");
+        buffer.set_cursor(12); // end of denominator
+        buffer.insert("-2");
+        assert_eq!(buffer.text(), "(6+7+1)/(9*8-2)");
+    }
+
+    #[test]
+    fn deleting_symbols_and_operators_respects_the_cursor() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("(6+7)/(9*8)");
+        buffer.set_cursor(4); // after 7
+        buffer.backspace();
+        assert_eq!(buffer.text(), "(6+)/(9*8)");
+        buffer.backspace(); // after +
+        assert_eq!(buffer.text(), "(6)/(9*8)");
+        // Denominator untouched by numerator edits.
+        buffer.set_cursor(10); // clamps/snaps to after 8 in the shorter text
+        buffer.backspace();
+        assert_eq!(buffer.text(), "(6)/(9*)");
+    }
+
+    #[test]
+    fn nested_fraction_inside_the_numerator() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/9");
+        buffer.set_cursor(1);
+        buffer.insert("/");
+        assert_eq!(buffer.text(), "6//9");
+        assert_eq!(rendered(buffer.text()), "((6)/())/(9)");
+        assert_eq!(buffer.cursor(), 2); // caret in the new empty denominator
+    }
+
+    #[test]
+    fn nested_fraction_inside_the_denominator() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/9");
+        buffer.set_cursor(3);
+        buffer.insert("/");
+        assert_eq!(buffer.text(), "6/(9/)");
+        assert_eq!(rendered(buffer.text()), "(6)/((9)/())");
+        assert_eq!(buffer.cursor(), 5);
+    }
+
+    #[test]
+    fn multiple_levels_of_nested_fractions() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/(9/)");
+        buffer.set_cursor(5); // empty inner denominator
+        buffer.insert("/");
+        assert_eq!(buffer.text(), "6/(9/(/))");
+        assert_eq!(rendered(buffer.text()), "(6)/((9)/(()/()))");
+        // Fill the innermost fraction and evaluate.
+        buffer.replace("6/(9/(1/2))");
+        assert_value(buffer.text(), 1.0 / 3.0, P);
+    }
+
+    #[test]
+    fn pressing_slash_after_a_product_in_the_denominator_does_not_hang() {
+        // Regression: the denominator becomes a parenthesized fraction `(5*6)/`, which used to
+        // make strip_grouping loop forever and freeze the app.
+        let mut buffer = InputBuffer::new();
+        buffer.replace("9/(5*6)");
+        buffer.set_cursor(6); // end of denominator content, before ')'
+        buffer.insert("/");
+        assert_eq!(buffer.text(), "9/(5*6/)");
+        assert_eq!(rendered(buffer.text()), "(9)/((5*6)/())");
+        assert_eq!(buffer.cursor(), 7); // caret in the new empty denominator
+    }
+
+    #[test]
+    fn parenthesized_fraction_operands_render_without_looping() {
+        assert_eq!(rendered("6/(9/)"), "(6)/((9)/())");
+        assert_eq!(rendered("(1/2)/3"), "((1)/(2))/(3)");
+        assert_eq!(rendered("1/(2/3)"), "(1)/((2)/(3))");
+        assert_eq!(rendered("9/(5*6/)"), "(9)/((5*6)/())");
+        assert_eq!(rendered("9/(5+6/)"), "(9)/(5+(6)/())");
+    }
+
+    #[test]
+    fn navigation_enters_and_leaves_nested_fractions_without_trapping() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("6/(9/(1/2))");
+        let positions = insertion_positions(buffer.text());
+        buffer.home();
+        assert!(buffer.at_start());
+        let mut seen = vec![buffer.caret()];
+        for _ in 0..positions.len() - 1 {
+            buffer.move_right();
+            seen.push(buffer.caret());
+        }
+        assert_eq!(seen, positions);
+        assert!(buffer.at_end());
+        for _ in 0..positions.len() - 1 {
+            buffer.move_left();
+        }
+        assert!(buffer.at_start());
+    }
+
+    #[test]
+    fn every_insertion_position_in_an_expression_fraction_is_reachable() {
+        let offsets: Vec<usize> = insertion_positions("(6+7)/(9*8)")
+            .iter()
+            .map(|c| c.offset)
+            .collect();
+        // before-edge, 4 numerator slots, 4 denominator slots, after-edge.
+        assert_eq!(offsets, vec![0, 1, 2, 3, 4, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn empty_numerator_and_denominator_regions_remain_editable() {
+        // Root-level grouping parens are preserved (only operand parens are stripped), so the
+        // empty fraction inside parens renders with those parens around it.
+        assert_eq!(rendered("(/)"), "(()/())");
+        let mut buffer = InputBuffer::new();
+        buffer.replace("(/)");
+        buffer.set_cursor(1); // empty numerator slot
+        buffer.insert("5");
+        assert_eq!(buffer.text(), "(5/)");
+        buffer.set_cursor(3); // empty denominator slot
+        buffer.insert("2");
+        assert_eq!(buffer.text(), "(5/2)");
+        assert_value(buffer.text(), 2.5, P);
+    }
+
+    #[test]
+    fn fraction_expression_evaluation_cases() {
+        assert_value("(6+7)/(9*8)", 13.0 / 72.0, P);
+        assert_value("6/(9+3)", 0.5, P);
+        assert_value("(6+7)/9", 13.0 / 9.0, P);
+        assert_value("6/(9*8)", 1.0 / 12.0, P);
+        assert_value("((6+7)*3)/(9*(8-2))", 39.0 / 54.0, P);
+    }
+
+    #[test]
+    fn fraction_expression_errors_are_preserved() {
+        assert!(evaluate("6/(9*0)", P).is_err());
+        assert!(evaluate("(6+7)/0", P).is_err());
+        assert!(evaluate("6/(9/(1/0))", P).is_err());
+    }
+
+    #[test]
+    fn fraction_expression_text_round_trips_through_replace() {
+        let text = "(6+7)/(9*8)";
+        let mut buffer = InputBuffer::new();
+        buffer.replace(text);
+        assert_eq!(buffer.text(), text);
+        assert_eq!(rendered(buffer.text()), "(6+7)/(9*8)");
+        assert_value(buffer.text(), 13.0 / 72.0, P);
     }
 }

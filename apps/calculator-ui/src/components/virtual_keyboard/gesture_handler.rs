@@ -127,20 +127,24 @@ pub fn lock_axis(dx: f64, dy: f64) -> Option<SwipeAxis> {
 }
 
 #[must_use]
-pub const fn direction_of(axis: SwipeAxis, dx: f64, dy: f64) -> SwipeDirection {
+pub const fn direction_of(axis: SwipeAxis, dx: f64, dy: f64) -> Option<SwipeDirection> {
     match axis {
         SwipeAxis::Horizontal => {
             if dx > 0.0 {
-                SwipeDirection::Right
+                Some(SwipeDirection::Right)
+            } else if dx < 0.0 {
+                Some(SwipeDirection::Left)
             } else {
-                SwipeDirection::Left
+                None
             }
         }
         SwipeAxis::Vertical => {
             if dy > 0.0 {
-                SwipeDirection::Down
+                Some(SwipeDirection::Down)
+            } else if dy < 0.0 {
+                Some(SwipeDirection::Up)
             } else {
-                SwipeDirection::Up
+                None
             }
         }
     }
@@ -298,19 +302,19 @@ mod tests {
     #[test]
     fn locked_axis_reports_the_live_destination() {
         assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0)),
+            mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0).unwrap()),
             KeyboardMode::Equations
         );
         assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0)),
+            mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0).unwrap()),
             KeyboardMode::Calculus
         );
         assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0)),
+            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0).unwrap()),
             KeyboardMode::Basic
         );
         assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0)),
+            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0).unwrap()),
             KeyboardMode::Matrices
         );
     }

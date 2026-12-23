@@ -19,7 +19,8 @@ pub struct DragState {
 impl DragState {
     #[must_use]
     pub fn direction(self) -> Option<SwipeDirection> {
-        self.axis.map(|axis| direction_of(axis, self.dx, self.dy))
+        self.axis
+            .and_then(|axis| direction_of(axis, self.dx, self.dy))
     }
 }
 
