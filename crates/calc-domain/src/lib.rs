@@ -90,13 +90,23 @@ pub enum Expr {
         span: Span,
         op_span: Span,
     },
+    /// A missing operand, produced only by the display-tolerant parser (`parse_incomplete`).
+    /// It carries an empty span at the point where the operand would begin, so the notation
+    /// tree can render an empty insertion slot (e.g. the denominator of a freshly typed `/`).
+    /// The strict parser never produces it and the evaluator rejects it.
+    Hole {
+        span: Span,
+    },
 }
 
 impl Expr {
     #[must_use]
     pub fn span(&self) -> Span {
         match self {
-            Self::Number { span, .. } | Self::Neg { span, .. } | Self::Binary { span, .. } => *span,
+            Self::Number { span, .. }
+            | Self::Neg { span, .. }
+            | Self::Binary { span, .. }
+            | Self::Hole { span } => *span,
         }
     }
 
@@ -118,6 +128,7 @@ impl Expr {
                 span,
                 op_span,
             },
+            Self::Hole { .. } => Self::Hole { span },
         }
     }
 }

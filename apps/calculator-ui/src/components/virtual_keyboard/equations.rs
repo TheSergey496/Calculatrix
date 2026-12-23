@@ -1,9 +1,10 @@
 //! Equations mode: layout foundation for P3. Every mathematical key is disabled.
+//! The shared editing row is rendered by the keyboard container, not here.
 
-use crate::components::key_button::{EDIT_ROW, KeyGrid, KeySpec};
+use crate::components::key_button::{KeyGrid, KeySpec};
 use dioxus::prelude::*;
 
-const KEYS: &[KeySpec] = &[
+pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec::future("x"),
     KeySpec::future("y"),
     KeySpec::future("z"),
@@ -31,7 +32,6 @@ pub fn EquationsKeys() -> Element {
     rsx! {
         div { class: "advanced-panel",
             KeyGrid { specs: KEYS }
-            KeyGrid { specs: EDIT_ROW }
         }
     }
 }

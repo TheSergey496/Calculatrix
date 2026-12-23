@@ -1,5 +1,5 @@
 //! Cursor controls, living in the strip above the keyboard. Outside the swipe surface, so
-//! pressing them can never be mistaken for a gesture.
+//! pressing them can never be mistaken for a gesture. No label or position counter.
 
 use crate::state::SessionState;
 use dioxus::prelude::*;
@@ -7,16 +7,11 @@ use dioxus::prelude::*;
 #[component]
 pub fn CursorBar() -> Element {
     let session = use_context::<SessionState>();
-    let (cursor, length) = {
-        let buffer = session.buffer.read();
-        (buffer.cursor(), buffer.text().len())
-    };
-    let at_start = cursor == 0;
-    let at_end = cursor >= length;
+    let at_start = session.at_start();
+    let at_end = session.at_end();
 
     rsx! {
         div { class: "cursor-bar",
-            span { class: "cursor-bar-label", "Cursor" }
             div { class: "cursor-keys",
                 button {
                     class: "cursor-key",
@@ -47,8 +42,6 @@ pub fn CursorBar() -> Element {
                     "\u{21e5}"
                 }
             }
-            span { class: "cursor-pos", "{cursor}\u{2009}/\u{2009}{length}" }
-            span { class: "cursor-hint", "drag the keypad to change mode" }
         }
     }
 }

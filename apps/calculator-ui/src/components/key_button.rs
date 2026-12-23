@@ -41,7 +41,6 @@ pub struct KeySpec {
     pub label: &'static str,
     pub kind: KeyKind,
     pub action: KeyAction,
-    pub full_row: bool,
 }
 
 impl KeySpec {
@@ -50,16 +49,6 @@ impl KeySpec {
             label,
             kind,
             action,
-            full_row: false,
-        }
-    }
-
-    pub const fn full(label: &'static str, kind: KeyKind, action: KeyAction) -> Self {
-        Self {
-            label,
-            kind,
-            action,
-            full_row: true,
         }
     }
 
@@ -67,15 +56,6 @@ impl KeySpec {
         Self::new(label, KeyKind::Future, KeyAction::Future)
     }
 }
-
-/// Editing controls shared by the advanced modes, all of which are implemented today.
-pub const EDIT_ROW: &[KeySpec] = &[
-    KeySpec::new("\u{232b}", KeyKind::Action, KeyAction::Backspace),
-    KeySpec::new("C", KeyKind::Action, KeyAction::Clear),
-    KeySpec::new("(", KeyKind::Operator, KeyAction::Insert("(")),
-    KeySpec::new(")", KeyKind::Operator, KeyAction::Insert(")")),
-    KeySpec::new("=", KeyKind::Accent, KeyAction::Evaluate),
-];
 
 #[component]
 pub fn KeyGrid(specs: &'static [KeySpec]) -> Element {
@@ -94,7 +74,6 @@ pub fn KeyButton(spec: KeySpec) -> Element {
     let keyboard = use_context::<KeyboardState>();
     let is_future = spec.action == KeyAction::Future;
     let kind_class = spec.kind.class();
-    let row_class = if spec.full_row { "key-full" } else { "" };
     let hint = if is_future {
         "Planned for a later phase"
     } else {
@@ -103,7 +82,7 @@ pub fn KeyButton(spec: KeySpec) -> Element {
 
     rsx! {
         button {
-            class: "key {kind_class} {row_class}",
+            class: "key {kind_class}",
             disabled: is_future,
             title: "{hint}",
             onclick: move |_| {

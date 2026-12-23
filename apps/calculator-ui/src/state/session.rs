@@ -41,6 +41,19 @@ impl SessionState {
         self.focus_input();
     }
 
+    pub fn set_caret(mut self, caret: calc_application::Cursor) {
+        self.buffer.write().set_caret(caret);
+        self.focus_input();
+    }
+
+    pub fn at_start(self) -> bool {
+        self.buffer.read().at_start()
+    }
+
+    pub fn at_end(self) -> bool {
+        self.buffer.read().at_end()
+    }
+
     pub fn move_left(mut self) {
         self.buffer.write().move_left();
         self.focus_input();

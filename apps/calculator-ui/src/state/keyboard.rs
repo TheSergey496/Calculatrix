@@ -2,7 +2,7 @@
 
 use crate::components::virtual_keyboard::gesture_handler::{
     KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, detect_swipe, direction_of, lock_axis,
-    mode_for_swipe,
+    mode_for_swipe, resolve_swipe,
 };
 use dioxus::prelude::*;
 
@@ -85,6 +85,13 @@ impl KeyboardState {
                 drag.dy = 0.0;
             }
         }
+        // A drag toward the already-active mode must not move the panel or preview a duplicate.
+        if let Some(direction) = drag.direction()
+            && resolve_swipe((self.mode)(), direction).is_none()
+        {
+            drag.dx = 0.0;
+            drag.dy = 0.0;
+        }
         self.drag.set(Some(drag));
     }
 
@@ -106,6 +113,10 @@ impl KeyboardState {
             None => (x - drag.start_x, y - drag.start_y),
         };
         if let Some(direction) = detect_swipe(dx, dy, SwipeConfig::default()) {
+            // Ignore a swipe whose destination is the active mode: no settle, no mode change.
+            if resolve_swipe((self.mode)(), direction).is_none() {
+                return;
+            }
             self.suppress_click.set(true);
             self.settle.set(Some(Settle {
                 direction,

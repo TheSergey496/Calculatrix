@@ -20,6 +20,7 @@ fn flatten(node: &Notation, out: &mut String) {
         Notation::Fraction {
             numerator,
             denominator,
+            ..
         } => {
             out.push('(');
             flatten(numerator, out);
@@ -162,16 +163,40 @@ fn error_entries_have_no_copyable_answer() {
 fn fractions_render_vertically_for_short_and_long_operands() {
     assert!(matches!(notation("1/2"), Notation::Fraction { .. }));
     assert_eq!(rendered(&notation("1/2")), "(1)/(2)");
+    // Redundant grouping parentheses are stripped for display; the source keeps them.
     assert_eq!(
         rendered(&notation("(123456+7)/(89*10)")),
-        "((123456+7))/((89*10))"
+        "(123456+7)/(89*10)"
     );
     assert_eq!(rendered(&notation("1/2/3")), "((1)/(2))/(3)");
     assert!((evaluate("(123456+7)/(89*10)", P).unwrap() - 138.722_471_910_1).abs() < 1e-8);
 }
 
 #[test]
-fn incomplete_input_renders_verbatim_with_a_caret() {
-    assert_eq!(rendered(&notation("125/")), "125/");
-    assert_eq!(rendered(&editable_notation("125/", 4)), "125/|");
+fn fraction_is_created_immediately_with_empty_denominator() {
+    assert!(matches!(notation("125/"), Notation::Fraction { .. }));
+    assert_eq!(rendered(&notation("125/")), "(125)/()");
+    assert_eq!(rendered(&editable_notation("125/", 4)), "(125)/(|)");
+    assert_eq!(rendered(&notation("12+34/")), "12+(34)/()");
+    assert_eq!(rendered(&editable_notation("12+34/", 6)), "12+(34)/(|)");
+}
+
+#[test]
+fn cursor_traverses_every_fraction_position_and_can_leave() {
+    let mut buffer = InputBuffer::new();
+    buffer.replace("123/456");
+    buffer.home();
+    assert!(buffer.at_start());
+    // before fraction, before 1, 1|2, 2|3, after 3, before 4, 4|5, 5|6, after 6, after fraction
+    let mut offsets = vec![buffer.cursor()];
+    for _ in 0..9 {
+        buffer.move_right();
+        offsets.push(buffer.cursor());
+    }
+    assert_eq!(offsets, vec![0, 0, 1, 2, 3, 4, 5, 6, 7, 7]);
+    assert!(buffer.at_end());
+    for _ in 0..9 {
+        buffer.move_left();
+    }
+    assert!(buffer.at_start());
 }

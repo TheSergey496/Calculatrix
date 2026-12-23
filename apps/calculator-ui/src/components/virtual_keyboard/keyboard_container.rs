@@ -3,15 +3,18 @@ use crate::components::virtual_keyboard::calculus::CalculusKeys;
 use crate::components::virtual_keyboard::cursor_bar::CursorBar;
 use crate::components::virtual_keyboard::equations::EquationsKeys;
 use crate::components::virtual_keyboard::gesture_handler::{
-    KeyboardMode, incoming_offset, mode_for_swipe, settle_class,
+    KeyboardMode, incoming_offset, mode_for_swipe, resolve_swipe, settle_class,
 };
 use crate::components::virtual_keyboard::matrices::MatricesKeys;
+use crate::components::virtual_keyboard::shared_row::SharedRow;
 use crate::state::KeyboardState;
 use dioxus::prelude::*;
 
 /// The keyboard follows the finger. While dragging, the active panel translates with the
 /// pointer and the destination panel is rendered alongside it, entering from the edge that
-/// swipe pulls from, so the next mode's buttons are genuinely on screen mid-gesture.
+/// swipe pulls from. The shared editing row sits outside the animated viewport, so it stays
+/// put in every mode and never duplicates during a transition. A swipe toward the active mode
+/// is ignored (no movement, no incoming panel).
 #[component]
 pub fn VirtualKeyboard() -> Element {
     let keyboard = use_context::<KeyboardState>();
@@ -19,11 +22,17 @@ pub fn VirtualKeyboard() -> Element {
     let drag = (keyboard.drag)();
     let settle = (keyboard.settle)();
 
-    let direction = drag.and_then(crate::state::keyboard::DragState::direction);
-    let (dx, dy) = drag.map_or((0.0, 0.0), |state| (state.dx, state.dy));
-    let dragging = direction.is_some();
-    let destination = direction.map_or(mode, mode_for_swipe);
-    let (in_x, in_y) = direction.map_or(("0%", "0%"), incoming_offset);
+    let active_direction = drag
+        .and_then(crate::state::keyboard::DragState::direction)
+        .filter(|&direction| resolve_swipe(mode, direction).is_some());
+    let dragging = active_direction.is_some();
+    let destination = active_direction.map_or(mode, mode_for_swipe);
+    let (dx, dy) = if dragging {
+        drag.map_or((0.0, 0.0), |state| (state.dx, state.dy))
+    } else {
+        (0.0, 0.0)
+    };
+    let (in_x, in_y) = active_direction.map_or(("0%", "0%"), incoming_offset);
     let landing = settle.map_or("", |state| settle_class(state.direction));
     let landing_offset = settle.map_or(0.0, |state| state.offset);
     let badge = format!("{} {}", destination.glyph(), destination.label());
@@ -60,21 +69,24 @@ pub fn VirtualKeyboard() -> Element {
                     keyboard.end(event.pointer_id(), point.x, point.y);
                 },
                 onpointercancel: move |_| keyboard.cancel(),
-                div { class: "{viewport_class}",
-                    div {
-                        key: "{mode.slug()}",
-                        class: "keyboard-panel is-current {landing}",
-                        style: "{landing_style}",
-                        ModePanel { mode }
-                    }
-                    if dragging {
+                div { class: "keyboard-body",
+                    div { class: "{viewport_class}",
                         div {
-                            key: "incoming-{destination.slug()}",
-                            class: "keyboard-panel is-incoming",
-                            style: "{incoming_style}",
-                            ModePanel { mode: destination }
+                            key: "{mode.slug()}",
+                            class: "keyboard-panel is-current {landing}",
+                            style: "{landing_style}",
+                            ModePanel { mode }
+                        }
+                        if dragging {
+                            div {
+                                key: "incoming-{destination.slug()}",
+                                class: "keyboard-panel is-incoming",
+                                style: "{incoming_style}",
+                                ModePanel { mode: destination }
+                            }
                         }
                     }
+                    SharedRow {}
                 }
                 if dragging {
                     div { class: "drag-badge", "{badge}" }

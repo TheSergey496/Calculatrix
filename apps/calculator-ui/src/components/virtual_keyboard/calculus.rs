@@ -1,9 +1,10 @@
 //! Calculus mode: layout foundation for P4, gated on the symbolic decision (ADR D1).
+//! The shared editing row is rendered by the keyboard container, not here.
 
-use crate::components::key_button::{EDIT_ROW, KeyGrid, KeySpec};
+use crate::components::key_button::{KeyGrid, KeySpec};
 use dioxus::prelude::*;
 
-const KEYS: &[KeySpec] = &[
+pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec::future("\u{222b}"),
     KeySpec::future("\u{222c}"),
     KeySpec::future("\u{222e}"),
@@ -31,7 +32,6 @@ pub fn CalculusKeys() -> Element {
     rsx! {
         div { class: "advanced-panel",
             KeyGrid { specs: KEYS }
-            KeyGrid { specs: EDIT_ROW }
         }
     }
 }

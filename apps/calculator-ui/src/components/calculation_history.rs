@@ -1,5 +1,4 @@
 use crate::components::expression_display::ExpressionDisplay;
-use crate::components::virtual_keyboard::gesture_handler::KeyboardMode;
 use crate::state::SessionState;
 use calc_application::HistoryEntry;
 use dioxus::prelude::*;
@@ -29,24 +28,9 @@ pub fn CalculationHistory() -> Element {
     });
 
     let entries = session.history.read().clone();
-    let hint = format!(
-        "Drag {} Basic \u{00b7} {} Equations \u{00b7} {} Calculus \u{00b7} {} Matrices",
-        KeyboardMode::Basic.glyph(),
-        KeyboardMode::Equations.glyph(),
-        KeyboardMode::Calculus.glyph(),
-        KeyboardMode::Matrices.glyph()
-    );
 
     rsx! {
         div { class: "history", role: "log",
-            if entries.is_empty() {
-                div { class: "history-empty",
-                    p { "Type an expression, then press =." }
-                    p { "Tap a past expression to edit it, or its answer to continue from it." }
-                    p { "Tap any character to move the cursor; drag the keypad to switch mode." }
-                    p { class: "swipe-hint", "{hint}" }
-                }
-            }
             for (index, entry) in entries.iter().enumerate() {
                 HistoryRow { key: "{index}", index, entry: entry.clone() }
             }

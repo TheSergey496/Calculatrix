@@ -5,5 +5,9 @@ pub mod equations;
 pub mod gesture_handler;
 pub mod keyboard_container;
 pub mod matrices;
+pub mod shared_row;
+
+#[cfg(test)]
+mod layout_tests;
 
 pub use keyboard_container::VirtualKeyboard;

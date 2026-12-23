@@ -6,14 +6,14 @@ use dioxus::prelude::*;
 #[component]
 pub fn CurrentInput() -> Element {
     let mut session = use_context::<SessionState>();
-    let (text, cursor) = {
+    let (text, caret) = {
         let buffer = session.buffer.read();
-        (buffer.text().to_string(), buffer.cursor())
+        (buffer.text().to_string(), buffer.caret())
     };
     let error_text = (session.error)().unwrap_or_default();
     let has_error = !error_text.is_empty();
     let is_empty = text.is_empty();
-    let notation = calc_application::editable_notation(&text, cursor);
+    let notation = calc_application::editable_notation_at(&text, &caret);
     let length = text.len();
 
     rsx! {
@@ -32,7 +32,6 @@ pub fn CurrentInput() -> Element {
             onkeydown: move |event| handle_key(&event, session),
             div { class: "current-label",
                 span { "Expression" }
-                span { class: "current-precision", "round to {session.precision.decimals()} dp" }
             }
             div {
                 class: "current-line",

@@ -1,6 +1,7 @@
 //! Centralised swipe navigation. Pure logic, no Dioxus imports, independently testable.
 //!
 //! ADR D6: swipe directions are ABSOLUTE destinations, never relative to the active mode.
+//! ADR D16: a swipe whose destination is the already-active mode is ignored entirely.
 //!
 //! ```text
 //!               BASIC          swipe DOWN  pulls Basic in from the top
@@ -56,11 +57,13 @@ impl KeyboardMode {
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub const fn available(self) -> bool {
         matches!(self, Self::Basic)
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub const fn phase(self) -> &'static str {
         match self {
@@ -93,6 +96,18 @@ pub const fn mode_for_swipe(direction: SwipeDirection) -> KeyboardMode {
         SwipeDirection::Right => KeyboardMode::Equations,
         SwipeDirection::Left => KeyboardMode::Calculus,
         SwipeDirection::Up => KeyboardMode::Matrices,
+    }
+}
+
+/// Absolute destination, unless the swipe points at the already-active mode — then the gesture
+/// is ignored (no transition, no duplicate panel, no mode change).
+#[must_use]
+pub fn resolve_swipe(current: KeyboardMode, direction: SwipeDirection) -> Option<KeyboardMode> {
+    let destination = mode_for_swipe(direction);
+    if destination == current {
+        None
+    } else {
+        Some(destination)
     }
 }
 
@@ -196,7 +211,7 @@ pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirect
 mod tests {
     use super::{
         KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, detect_swipe, direction_of,
-        incoming_offset, lock_axis, mode_for_swipe, settle_class,
+        incoming_offset, lock_axis, mode_for_swipe, resolve_swipe, settle_class,
     };
 
     #[test]
@@ -237,6 +252,38 @@ mod tests {
         .collect();
         for mode in KeyboardMode::ALL {
             assert!(reached.contains(&mode), "{mode:?} is unreachable");
+        }
+    }
+
+    #[test]
+    fn swipe_to_the_active_mode_is_ignored_from_every_mode() {
+        let same = [
+            (KeyboardMode::Basic, SwipeDirection::Down),
+            (KeyboardMode::Equations, SwipeDirection::Right),
+            (KeyboardMode::Calculus, SwipeDirection::Left),
+            (KeyboardMode::Matrices, SwipeDirection::Up),
+        ];
+        for (mode, direction) in same {
+            assert_eq!(resolve_swipe(mode, direction), None);
+        }
+    }
+
+    #[test]
+    fn other_swipes_still_map_absolutely() {
+        for start in KeyboardMode::ALL {
+            for (direction, destination) in [
+                (SwipeDirection::Down, KeyboardMode::Basic),
+                (SwipeDirection::Right, KeyboardMode::Equations),
+                (SwipeDirection::Left, KeyboardMode::Calculus),
+                (SwipeDirection::Up, KeyboardMode::Matrices),
+            ] {
+                let expected = if destination == start {
+                    None
+                } else {
+                    Some(destination)
+                };
+                assert_eq!(resolve_swipe(start, direction), expected);
+            }
         }
     }
 

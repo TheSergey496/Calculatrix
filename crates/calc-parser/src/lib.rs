@@ -112,6 +112,20 @@ pub fn lex(input: &str) -> Vec<Token> {
 
 /// Parses a complete expression. Trailing content is an error, never silently dropped.
 pub fn parse(input: &str) -> Result<Expr, CalcError> {
+    parse_with(input, false)
+}
+
+/// Display-tolerant parse: identical to [`parse`] except that a *missing operand at the end of
+/// the input* becomes [`Expr::Hole`] instead of an error. This lets the notation tree render a
+/// freshly typed `/` as a real fraction with an empty denominator while the user is still
+/// typing. Every other diagnostic (unmatched parens, malformed numbers, trailing tokens,
+/// unknown characters) is unchanged, and evaluation always uses the strict [`parse`], so the
+/// mathematical meaning of complete input is untouched.
+pub fn parse_incomplete(input: &str) -> Result<Expr, CalcError> {
+    parse_with(input, true)
+}
+
+fn parse_with(input: &str, tolerant: bool) -> Result<Expr, CalcError> {
     if input.trim().is_empty() {
         return Err(CalcError::Empty);
     }
@@ -123,6 +137,7 @@ pub fn parse(input: &str) -> Result<Expr, CalcError> {
         source: input,
         tokens,
         pos: 0,
+        tolerant,
     };
     let expr = parser.expr(0, 0)?;
     if let Some(token) = parser.peek() {
@@ -157,6 +172,7 @@ struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    tolerant: bool,
 }
 
 impl Parser<'_> {
@@ -168,7 +184,15 @@ impl Parser<'_> {
         if depth > MAX_DEPTH {
             return Err(CalcError::NestingTooDeep);
         }
-        let token = self.peek().ok_or(CalcError::UnexpectedEnd)?;
+        let Some(token) = self.peek() else {
+            if self.tolerant {
+                let end = self.source.len();
+                return Ok(Expr::Hole {
+                    span: Span::new(end, end),
+                });
+            }
+            return Err(CalcError::UnexpectedEnd);
+        };
         let at = token.span.start;
 
         let mut lhs = match token.kind {
@@ -207,6 +231,11 @@ impl Parser<'_> {
                 inner.widened(Span::new(at, close.end))
             }
             TokenKind::CloseParen => return Err(CalcError::UnmatchedParen { at }),
+            // Display tolerance: a division with no left operand yet ("/8") gets an empty
+            // numerator slot. The slash is left for the infix loop to consume.
+            TokenKind::Slash if self.tolerant => Expr::Hole {
+                span: Span::new(at, at),
+            },
             _ => return Err(CalcError::ExpectedNumber { at }),
         };
 
@@ -237,7 +266,7 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TokenKind, lex, parse};
+    use super::{TokenKind, lex, parse, parse_incomplete};
     use calc_domain::{BinaryOp, CalcError, Expr};
 
     /// Number of binary nodes on the left spine. Iterative, so the check itself cannot
@@ -385,5 +414,37 @@ mod tests {
 
         let shallow = format!("{}5{}", "(".repeat(60), ")".repeat(60));
         assert!(parse(&shallow).is_ok());
+    }
+
+    #[test]
+    fn incomplete_parse_fills_a_missing_denominator_with_a_hole() {
+        let expr = parse_incomplete("12+34/").unwrap();
+        let Expr::Binary { op, rhs, .. } = expr else {
+            panic!("expected addition at the root");
+        };
+        assert_eq!(op, BinaryOp::Add);
+        let Expr::Binary { op, rhs, .. } = *rhs else {
+            panic!("expected a division as the right operand");
+        };
+        assert_eq!(op, BinaryOp::Div);
+        assert!(matches!(*rhs, Expr::Hole { .. }));
+    }
+
+    #[test]
+    fn incomplete_parse_keeps_strict_diagnostics() {
+        assert_eq!(
+            parse_incomplete("(2+3"),
+            Err(CalcError::UnmatchedParen { at: 0 })
+        );
+        assert_eq!(
+            parse_incomplete("2..3"),
+            Err(CalcError::InvalidNumber { at: 0 })
+        );
+        assert_eq!(
+            parse_incomplete("abc"),
+            Err(CalcError::UnexpectedCharacter { at: 0 })
+        );
+        // Complete input parses identically to the strict parser.
+        assert_eq!(parse_incomplete("2+3*4").unwrap(), parse("2+3*4").unwrap());
     }
 }

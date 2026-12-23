@@ -11,6 +11,8 @@ use calc_domain::{BinaryOp, CalcError, Expr, Precision};
 pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
     match expr {
         Expr::Number { value, .. } => Ok(*value),
+        // A hole only ever comes from the display-tolerant parser; it is not a value.
+        Expr::Hole { .. } => Err(CalcError::UnexpectedEnd),
         Expr::Neg { operand, .. } => Ok(-evaluate(operand)?),
         Expr::Binary {
             op,

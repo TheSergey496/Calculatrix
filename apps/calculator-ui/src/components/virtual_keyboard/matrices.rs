@@ -1,9 +1,10 @@
 //! Matrices mode: layout foundation for P3 (`calc-linear-algebra`).
+//! The shared editing row is rendered by the keyboard container, not here.
 
-use crate::components::key_button::{EDIT_ROW, KeyGrid, KeySpec};
+use crate::components::key_button::{KeyGrid, KeySpec};
 use dioxus::prelude::*;
 
-const KEYS: &[KeySpec] = &[
+pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec::future("2\u{00d7}2"),
     KeySpec::future("3\u{00d7}3"),
     KeySpec::future("m\u{00d7}n"),
@@ -31,7 +32,6 @@ pub fn MatricesKeys() -> Element {
     rsx! {
         div { class: "advanced-panel",
             KeyGrid { specs: KEYS }
-            KeyGrid { specs: EDIT_ROW }
         }
     }
 }
