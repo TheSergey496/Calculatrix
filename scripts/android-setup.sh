@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
-# Installs and verifies the Android toolchain Calculatrix targets.
+# Installs and verifies the Android toolchain Calculatrix targets (Linux/macOS).
+# Windows: run scripts/android-setup.ps1 from PowerShell instead of this script.
 # Baseline: minSdk 24, targetSdk/compileSdk 35, NDK 27.2.12479018, JDK 17.
 set -eu
 
@@ -8,7 +9,7 @@ PLATFORM="android-35"
 BUILD_TOOLS="35.0.0"
 
 echo "==> Rust targets"
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
 
 if [ -z "${ANDROID_HOME:-}" ]; then
   echo "ANDROID_HOME is not set. Install Android Studio or the command-line SDK, then export it." >&2

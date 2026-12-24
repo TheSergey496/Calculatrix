@@ -7,3 +7,15 @@ asset_dir = "assets"
 identifier = "org.TheSergey496.calculatrix"
 publisher = "Calculatrix"
 # icon = [...]   # P5, once real icons exist. Bundling is not part of P0.
+
+# Android SDK baseline, matching README.md and scripts/android-setup.*:
+# minSdk 24, targetSdk/compileSdk 35. Without these, dx 0.7 generates 24/34/34.
+# Keys verified against dioxus-cli 0.7.10 (packages/cli/src/config/manifest.rs).
+[android]
+min_sdk = 24
+target_sdk = 35
+compile_sdk = 35
+
+# Release signing ([bundle.android]: jks_file, jks_password, key_alias, key_password)
+# is injected at build time by .github/workflows/release.yml from GitHub Secrets.
+# Never commit keystores or passwords. See docs/building.md ("Android signing").

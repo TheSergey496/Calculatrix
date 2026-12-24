@@ -7,3 +7,7 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Android release signing material - never commit keystores or passwords.
+*.jks
+*.keystore
