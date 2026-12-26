@@ -337,7 +337,15 @@ impl InputBuffer {
     /// inserted automatically when the template follows a completed operand (implicit
     /// multiplication stays out of the grammar), and the caret lands in the first empty slot so
     /// the user can immediately type the argument, limit or operand.
+    ///
+    /// Templates that *begin* with an infix operator (the power keys `^`, `^2`, `^3`) are not
+    /// operands: they route through [`Self::insert`] so they never auto-multiply (`2` + `x²`
+    /// gives `2^2`, not `2*^2`) and so they reuse the same region protection as typed operators.
     pub fn insert_template(&mut self, template: &str) {
+        if template.starts_with(['+', '-', '*', '/', '^']) {
+            self.insert(template);
+            return;
+        }
         if self.settled {
             self.text.clear();
             self.cursor = 0;
@@ -360,6 +368,18 @@ impl InputBuffer {
             first_hole_in(&calc_parser::parse_editing(&self.text), start, end).unwrap_or(end);
         self.settled = false;
         self.snap_offset();
+    }
+
+    /// The `e` key is contextual: immediately after a numeric literal that has no exponent yet
+    /// it appends the scientific-notation marker (`0.879` → `0.879e`), so the notation the
+    /// formatter produces can be typed and continued. Everywhere else it inserts Euler's
+    /// constant as a template (auto-multiplied after an operand).
+    pub fn insert_e(&mut self) {
+        if continues_number_literal(&self.text, self.cursor) {
+            self.insert("e");
+        } else {
+            self.insert_template("e");
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -464,10 +484,40 @@ impl InputBuffer {
     }
 }
 
+/// Whether the caret sits at the end of a complete numeric literal that could still take an
+/// exponent marker. Uses the lexer so a literal that already carries `e`/`E` is excluded.
+fn continues_number_literal(text: &str, cursor: usize) -> bool {
+    for token in calc_parser::lex(text) {
+        if token.span.end == cursor && token.kind == TokenKind::Number {
+            let literal = &text[token.span.start..token.span.end];
+            return !literal.contains(['e', 'E']);
+        }
+    }
+    false
+}
+
+/// A plain decimal or scientific-notation number (no operators, no grouping). Used by
+/// `toggle_sign` so negating `0.879e-31` yields `-0.879e-31`, not `-(0.879e-31)`.
 fn is_plain_number(text: &str) -> bool {
-    !text.is_empty()
-        && text.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && text.chars().filter(|&c| c == '.').count() <= 1
+    if text.is_empty() {
+        return false;
+    }
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (&text[..at], Some(&text[at + 1..])),
+        None => (text, None),
+    };
+    let mantissa_ok = !mantissa.is_empty()
+        && mantissa != "."
+        && mantissa.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && mantissa.chars().filter(|&c| c == '.').count() <= 1;
+    let exponent_ok = match exponent {
+        None => true,
+        Some(exp) => {
+            let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+        }
+    };
+    mantissa_ok && exponent_ok
 }
 
 // ---------------------------------------------------------------------------
@@ -832,7 +882,10 @@ fn explode(
 fn lower(expr: &Expr, source: &str) -> Notation {
     let span = expr.span();
     match expr {
-        Expr::Number { .. } => row(text_nodes(source, span)),
+        // A numeric literal is one semantic unit: every character (including the `e`, sign and
+        // digits of a scientific-notation exponent) is coloured as a number, never as invalid
+        // text or a stray operator. Per-character spans keep tap-to-place-caret working.
+        Expr::Number { .. } => row(number_nodes(source, span)),
         Expr::Constant { constant, span } => Notation::Text {
             text: constant.glyph().to_string(),
             class: TokenClass::Constant,
@@ -1095,6 +1148,24 @@ fn text_nodes(source: &str, span: Span) -> Vec<Notation> {
     parts
 }
 
+/// One display leaf per character of a numeric literal, all classified as `Number` so the
+/// exponent marker and sign of scientific notation are not mistaken for invalid/operator text.
+fn number_nodes(source: &str, span: Span) -> Vec<Notation> {
+    let mut parts = Vec::new();
+    let mut offset = span.start;
+    for ch in source[span.start..span.end].chars() {
+        let next = offset + ch.len_utf8();
+        parts.push(Notation::Text {
+            text: ch.to_string(),
+            class: TokenClass::Number,
+            span: Span::new(offset, next),
+            atomic: false,
+        });
+        offset = next;
+    }
+    parts
+}
+
 fn row(parts: Vec<Notation>) -> Notation {
     if parts.len() == 1 {
         parts.into_iter().next().unwrap_or(Notation::Caret)
@@ -1257,11 +1328,74 @@ fn find_fraction_edge(
 }
 
 // ---------------------------------------------------------------------------
+// Bound index variables (summation / product scope)
+// ---------------------------------------------------------------------------
+
+/// The index variable bound at `offset`, if the caret is inside the *body* of a summation or
+/// product. The innermost enclosing big operator wins, so nested sums/products resolve to the
+/// nearest scope. The body is the only slot where the index is bound (the evaluator pushes the
+/// index value while evaluating the body, not the limits), which is exactly where this offers
+/// the contextual insertion key.
+///
+/// Binding is by name within scope, matching the evaluator: inserting this character into the
+/// body references the bound index. Renaming the index does not rewrite existing body
+/// references (they remain ordinary variables resolved by name at evaluation); this key always
+/// inserts the *current* index name so new references stay correct.
+#[must_use]
+pub fn bound_index_at(text: &str, offset: usize) -> Option<char> {
+    big_op_index(&calc_parser::parse_editing(text), offset)
+}
+
+fn big_op_index(expr: &Expr, offset: usize) -> Option<char> {
+    match expr {
+        Expr::BigOp {
+            index,
+            lower,
+            upper,
+            body,
+            ..
+        } => {
+            if let Some(inner) = big_op_index(body, offset) {
+                return Some(inner);
+            }
+            let body_span = body.span();
+            if offset >= body_span.start
+                && offset <= body_span.end
+                && let Expr::Variable { name, .. } = index.as_ref()
+            {
+                return Some(*name);
+            }
+            big_op_index(index, offset)
+                .or_else(|| big_op_index(lower, offset))
+                .or_else(|| big_op_index(upper, offset))
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            big_op_index(lhs, offset).or_else(|| big_op_index(rhs, offset))
+        }
+        Expr::Neg { operand, .. } => big_op_index(operand, offset),
+        Expr::Seq { items, .. } => items.iter().find_map(|item| big_op_index(item, offset)),
+        Expr::Call { arg, .. } => big_op_index(arg, offset),
+        Expr::Derivative {
+            variable,
+            order,
+            operand,
+            ..
+        } => big_op_index(variable, offset)
+            .or_else(|| order.as_deref().and_then(|o| big_op_index(o, offset)))
+            .or_else(|| big_op_index(operand, offset)),
+        Expr::Differential { variable, .. } => big_op_index(variable, offset),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Structure-preserving insertion and atomic deletion
 // ---------------------------------------------------------------------------
 
-/// Insert text, protecting an open fraction operand: typing an operator at the end of a
-/// numerator/denominator wraps that operand in parentheses so the operator stays inside it.
+/// Insert text, protecting an open fraction operand or power exponent: typing an operator at
+/// the end of a numerator/denominator or exponent wraps that operand in parentheses so the
+/// operator stays inside it. This is what lets an exponent grow into a full sub-expression
+/// (`2^3` + `+` → `2^(3+)`, `2^5` + `/` → `2^(5/)`) using the same editing infrastructure.
 fn insert_preserving_fractions(
     text: &str,
     cursor: usize,
@@ -1293,8 +1427,9 @@ fn insert_preserving_fractions(
     plain()
 }
 
-/// The innermost fraction operand (numerator or denominator span) whose end is at `cursor`.
-/// Recurses into structured slots so a fraction nested inside `sin(…)` is protected too.
+/// The innermost fraction operand (numerator or denominator span) or power exponent whose end
+/// is at `cursor`. Recurses into structured slots so a fraction nested inside `sin(…)` is
+/// protected too, and so the exponent of a power behaves like an editable region.
 fn innermost_region(expr: &Expr, cursor: usize) -> Option<Span> {
     match expr {
         Expr::Binary {
@@ -1313,6 +1448,23 @@ fn innermost_region(expr: &Expr, cursor: usize) -> Option<Span> {
             if cursor == left.end && left.start < cursor {
                 return Some(left);
             }
+            if cursor == right.end && right.start < cursor {
+                return Some(right);
+            }
+            None
+        }
+        Expr::Binary {
+            op: BinaryOp::Pow,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(deeper) =
+                innermost_region(lhs, cursor).or_else(|| innermost_region(rhs, cursor))
+            {
+                return Some(deeper);
+            }
+            let right = rhs.span();
             if cursor == right.end && right.start < cursor {
                 return Some(right);
             }
@@ -1550,7 +1702,8 @@ fn template_action(
 mod tests {
     use super::{
         Cursor, InputBuffer, Notation, Outcome, Precision, StructKind, TokenClass,
-        cursor_after_symbol, editable_notation, evaluate, insertion_positions, notation,
+        bound_index_at, cursor_after_symbol, editable_notation, evaluate, insertion_positions,
+        notation,
     };
     use calc_domain::Span;
 
@@ -1812,5 +1965,185 @@ mod tests {
         assert_eq!(buffer.cursor(), 5);
         let caret: Cursor = buffer.caret();
         assert_eq!(caret.offset, 5);
+    }
+
+    // ---- Phase Two corrective tests ----------------------------------------
+
+    #[test]
+    fn power_template_after_number_does_not_auto_multiply() {
+        let mut buffer = buffer("2");
+        buffer.insert_template("^2");
+        assert_eq!(buffer.text(), "2^2");
+        assert_eq!(
+            evaluate(buffer.text(), Precision::default()),
+            Outcome::Value("4".to_string())
+        );
+    }
+
+    #[test]
+    fn power_template_after_fraction_stays_in_the_denominator() {
+        let mut buffer = buffer("1/2");
+        buffer.set_cursor(3); // end of denominator
+        buffer.insert_template("^2");
+        assert_eq!(buffer.text(), "1/(2^2)");
+        assert_eq!(
+            evaluate(buffer.text(), Precision::default()),
+            Outcome::Value("0.25".to_string())
+        );
+    }
+
+    #[test]
+    fn exponent_grows_into_a_fraction() {
+        let mut buffer = InputBuffer::new();
+        buffer.insert("2");
+        buffer.insert("^");
+        buffer.insert("5");
+        buffer.insert("/");
+        buffer.insert("8");
+        assert_eq!(buffer.text(), "2^(5/8)");
+        let Notation::Structured {
+            kind: StructKind::Power,
+            slots,
+            ..
+        } = notation(buffer.text())
+        else {
+            panic!("expected a power");
+        };
+        assert!(matches!(slots[1], Notation::Fraction { .. }));
+        assert!(!evaluate(buffer.text(), Precision::default()).is_error());
+    }
+
+    #[test]
+    fn exponent_grows_with_operators_and_functions() {
+        let mut buffer = buffer("2^3");
+        buffer.set_cursor(3);
+        buffer.insert("+");
+        buffer.insert("4");
+        assert_eq!(buffer.text(), "2^(3+4)");
+        assert_eq!(
+            evaluate(buffer.text(), Precision::default()),
+            Outcome::Value("128".to_string())
+        );
+
+        let mut nested = InputBuffer::new();
+        nested.insert("x");
+        nested.insert("^");
+        nested.insert_template("sin()");
+        nested.insert("y");
+        nested.insert("+");
+        nested.insert("1");
+        assert_eq!(nested.text(), "x^sin(y+1)");
+        let Notation::Structured {
+            kind: StructKind::Power,
+            slots,
+            ..
+        } = notation(nested.text())
+        else {
+            panic!("expected a power");
+        };
+        assert!(matches!(
+            slots[1],
+            Notation::Structured {
+                kind: StructKind::Call(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn scientific_e_key_continues_a_numeric_literal() {
+        let mut buffer = InputBuffer::new();
+        buffer.insert("0.879");
+        buffer.insert_e();
+        assert_eq!(buffer.text(), "0.879e");
+        buffer.insert("-");
+        buffer.insert("31");
+        assert_eq!(buffer.text(), "0.879e-31");
+        assert!(!evaluate(buffer.text(), Precision::default()).is_error());
+    }
+
+    #[test]
+    fn scientific_e_elsewhere_inserts_euler() {
+        let mut after_call = buffer("sin(5)");
+        after_call.insert_e();
+        assert_eq!(after_call.text(), "sin(5)*e");
+
+        let mut after_operator = buffer("2*");
+        after_operator.insert_e();
+        assert_eq!(after_operator.text(), "2*e");
+    }
+
+    #[test]
+    fn scientific_notation_is_accepted_in_all_forms() {
+        for input in ["0.879e-31", "0.879E-31", "1e10", "1.5e-3", "2.0E+8"] {
+            assert!(
+                !evaluate(input, Precision::default()).is_error(),
+                "{input} should be valid input"
+            );
+        }
+        assert_eq!(
+            evaluate("0.879E-31", Precision::default()),
+            evaluate("0.879e-31", Precision::default())
+        );
+        assert_eq!(
+            evaluate("2.0E+8", Precision::default()),
+            Outcome::Value("200000000".to_string())
+        );
+    }
+
+    #[test]
+    fn scientific_number_displays_as_number_not_invalid() {
+        fn all_numbers(node: &Notation) -> bool {
+            match node {
+                Notation::Text { class, .. } => *class == TokenClass::Number,
+                Notation::Row(parts) => parts.iter().all(all_numbers),
+                _ => false,
+            }
+        }
+        assert!(all_numbers(&notation("0.879e-31")));
+    }
+
+    #[test]
+    fn toggle_sign_handles_scientific_notation() {
+        let mut buffer = buffer("0.879e-31");
+        buffer.toggle_sign();
+        assert_eq!(buffer.text(), "-0.879e-31");
+        buffer.toggle_sign();
+        assert_eq!(buffer.text(), "0.879e-31");
+    }
+
+    #[test]
+    fn bound_index_is_offered_inside_the_body_and_inserts() {
+        let mut buffer = InputBuffer::new();
+        buffer.insert_template("sum(k,1,,)");
+        buffer.insert("5"); // upper limit
+        buffer.set_cursor(10); // body hole of "sum(k,1,5,)"
+        assert_eq!(bound_index_at(buffer.text(), buffer.cursor()), Some('k'));
+        buffer.insert_template("k");
+        assert_eq!(buffer.text(), "sum(k,1,5,k)");
+        assert_eq!(
+            evaluate(buffer.text(), Precision::default()),
+            Outcome::Value("15".to_string())
+        );
+    }
+
+    #[test]
+    fn bound_index_resolves_the_innermost_scope() {
+        let text = "sum(k,1,3,sum(j,1,2,k+j))";
+        // Offset 21 is inside the inner body `k+j`.
+        assert_eq!(bound_index_at(text, 21), Some('j'));
+        assert_eq!(
+            evaluate(text, Precision::default()),
+            Outcome::Value("21".to_string())
+        );
+    }
+
+    #[test]
+    fn renaming_the_index_does_not_rewrite_existing_references() {
+        // Documents the name-based binding limitation: the body still references `k`, which is
+        // now free, while the contextual key offers the current index name `j`.
+        let text = "sum(j,1,5,k)";
+        assert_eq!(bound_index_at(text, 10), Some('j'));
+        assert!(evaluate(text, Precision::default()).is_error());
     }
 }

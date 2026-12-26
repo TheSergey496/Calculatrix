@@ -3,8 +3,8 @@
 //! evaluate what is supported, and confirm explicit unsupported states). Not executed here.
 
 use calc_application::{
-    Cursor, InputBuffer, Notation, Outcome, Precision, Span, StructKind, cursor_after_symbol,
-    evaluate, insertion_positions, notation,
+    Cursor, InputBuffer, Notation, Outcome, Precision, Span, StructKind, bound_index_at,
+    cursor_after_symbol, evaluate, insertion_positions, notation,
 };
 
 fn buffer(text: &str) -> InputBuffer {
@@ -163,4 +163,134 @@ fn constants_have_no_interior_cursor_positions() {
 fn dy_dx_reuses_the_fraction_renderer() {
     // d(y)/d(x) is a division of two differentials -> a real fraction node.
     assert!(matches!(notation("d(y)/d(x)"), Notation::Fraction { .. }));
+}
+
+// ---- Phase Two corrective integration tests --------------------------------
+
+#[test]
+fn scientific_notation_is_valid_input_and_round_trips() {
+    for input in ["0.879e-31", "0.879E-31", "1e10", "1.5e-3", "2.0E+8"] {
+        let outcome = evaluate(input, Precision::default());
+        assert!(!outcome.is_error(), "{input} should be accepted");
+    }
+    assert_eq!(
+        evaluate("0.879E-31", Precision::default()),
+        evaluate("0.879e-31", Precision::default())
+    );
+    // A displayed tiny value is not silently zeroed and re-parses to itself.
+    let shown = evaluate("1/8000000000", Precision::default());
+    let Outcome::Value(text) = &shown else {
+        panic!("expected a value");
+    };
+    assert!(text.contains('e'));
+    assert_ne!(text, "0");
+    assert_eq!(evaluate(text, Precision::default()), shown);
+}
+
+#[test]
+fn scientific_notation_can_be_typed_with_the_e_key() {
+    let mut buffer = InputBuffer::new();
+    buffer.insert("0.879");
+    buffer.insert_e();
+    assert_eq!(buffer.text(), "0.879e");
+    buffer.insert("-");
+    buffer.insert("31");
+    assert_eq!(buffer.text(), "0.879e-31");
+    assert!(!evaluate(buffer.text(), Precision::default()).is_error());
+}
+
+#[test]
+fn exponents_hold_full_editable_sub_expressions() {
+    // A fraction inside an exponent, built by typing.
+    let mut frac = InputBuffer::new();
+    frac.insert("2");
+    frac.insert("^");
+    frac.insert("5");
+    frac.insert("/");
+    frac.insert("8");
+    assert_eq!(frac.text(), "2^(5/8)");
+    let Notation::Structured { kind: StructKind::Power, slots, .. } = notation(frac.text()) else {
+        panic!("expected a power");
+    };
+    assert!(matches!(slots[1], Notation::Fraction { .. }));
+    assert!(!evaluate(frac.text(), Precision::default()).is_error());
+
+    // A function inside an exponent.
+    let mut func = InputBuffer::new();
+    func.insert("x");
+    func.insert("^");
+    func.insert_template("sin()");
+    func.insert("y");
+    func.insert("+");
+    func.insert("1");
+    assert_eq!(func.text(), "x^sin(y+1)");
+
+    // Individual contents delete without destroying the power.
+    let mut edit = buffer("2^(3+4)");
+    edit.set_cursor(6); // after '4'
+    edit.backspace();
+    assert_eq!(edit.text(), "2^(3+)");
+    assert!(matches!(
+        notation(edit.text()),
+        Notation::Structured { kind: StructKind::Power, .. }
+    ));
+}
+
+#[test]
+fn power_keys_do_not_auto_multiply() {
+    let mut number = buffer("2");
+    number.insert_template("^2");
+    assert_eq!(number.text(), "2^2");
+    assert_eq!(
+        evaluate(number.text(), Precision::default()),
+        Outcome::Value("4".to_string())
+    );
+
+    let mut fraction = buffer("1/2");
+    fraction.set_cursor(3);
+    fraction.insert_template("^2");
+    assert_eq!(fraction.text(), "1/(2^2)");
+    assert_eq!(
+        evaluate(fraction.text(), Precision::default()),
+        Outcome::Value("0.25".to_string())
+    );
+}
+
+#[test]
+fn summation_index_is_bound_and_insertable_into_the_body() {
+    let mut sum = InputBuffer::new();
+    sum.insert_template("sum(k,1,,)");
+    sum.insert("5"); // upper limit
+    sum.set_cursor(10); // body hole of "sum(k,1,5,)"
+    assert_eq!(bound_index_at(sum.text(), sum.cursor()), Some('k'));
+    sum.insert_template("k");
+    assert_eq!(sum.text(), "sum(k,1,5,k)");
+    assert_eq!(
+        evaluate(sum.text(), Precision::default()),
+        Outcome::Value("15".to_string())
+    );
+
+    // A product body can reference its index too.
+    assert_eq!(
+        evaluate("prod(k,1,5,k+1)", Precision::default()),
+        Outcome::Value("720".to_string())
+    );
+}
+
+#[test]
+fn nested_big_ops_resolve_the_innermost_index() {
+    let text = "sum(k,1,3,sum(j,1,2,k+j))";
+    assert_eq!(bound_index_at(text, 21), Some('j'));
+    assert_eq!(
+        evaluate(text, Precision::default()),
+        Outcome::Value("21".to_string())
+    );
+}
+
+#[test]
+fn index_binding_is_by_name_and_rename_is_not_propagated() {
+    // Documents the limitation: renaming the index leaves old body references free.
+    let text = "sum(j,1,5,k)";
+    assert_eq!(bound_index_at(text, 10), Some('j'));
+    assert!(evaluate(text, Precision::default()).is_error());
 }

@@ -11,8 +11,8 @@
 //!              MATRICES        swipe UP    pulls Matrices in from the bottom
 //! ```
 
-/// How far the pointer must travel before the drag axis locks. Small, so the incoming panel
-/// appears almost immediately; committing uses the larger `SwipeConfig` threshold.
+/// How far the pointer must travel before the drag axis locks. Small, so a deliberate drag is
+/// recognised quickly; committing uses the larger `SwipeConfig` threshold.
 pub const AXIS_LOCK_PX: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,17 +152,6 @@ pub const fn direction_of(axis: SwipeAxis, dx: f64, dy: f64) -> Option<SwipeDire
     }
 }
 
-/// Where the incoming panel starts, relative to the viewport, for a given swipe direction.
-#[must_use]
-pub const fn incoming_offset(direction: SwipeDirection) -> (&'static str, &'static str) {
-    match direction {
-        SwipeDirection::Right => ("-100%", "0%"),
-        SwipeDirection::Left => ("100%", "0%"),
-        SwipeDirection::Down => ("0%", "-100%"),
-        SwipeDirection::Up => ("0%", "100%"),
-    }
-}
-
 /// Continuation animation for the panel that has just become active.
 #[must_use]
 pub const fn settle_class(direction: SwipeDirection) -> &'static str {
@@ -189,6 +178,8 @@ impl Default for SwipeConfig {
     }
 }
 
+/// Recognise a swipe from a net displacement (used on release for a fast flick with no
+/// intermediate move events). Requires a dominant axis and a deliberate distance.
 #[must_use]
 pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirection> {
     let horizontal = dx.abs();
@@ -213,11 +204,28 @@ pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirect
     None
 }
 
+/// Whether a displacement is a deliberate swipe along an already-locked direction: the travel
+/// along that axis must reach the commit distance and dominate the perpendicular travel. The
+/// direction is frozen by the caller, so this never re-selects an axis mid-gesture.
+#[must_use]
+pub fn deliberate_swipe(
+    direction: SwipeDirection,
+    dx: f64,
+    dy: f64,
+    config: SwipeConfig,
+) -> bool {
+    let (along, across) = match direction {
+        SwipeDirection::Left | SwipeDirection::Right => (dx.abs(), dy.abs()),
+        SwipeDirection::Up | SwipeDirection::Down => (dy.abs(), dx.abs()),
+    };
+    along >= config.min_distance && along >= across * config.axis_ratio
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, detect_swipe, direction_of,
-        incoming_offset, lock_axis, mode_for_swipe, resolve_swipe, settle_class,
+        KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, deliberate_swipe, detect_swipe,
+        direction_of, lock_axis, mode_for_swipe, resolve_swipe, settle_class,
     };
 
     #[test]
@@ -253,9 +261,9 @@ mod tests {
             SwipeDirection::Left,
             SwipeDirection::Up,
         ]
-        .into_iter()
-        .map(mode_for_swipe)
-        .collect();
+            .into_iter()
+            .map(mode_for_swipe)
+            .collect();
         for mode in KeyboardMode::ALL {
             assert!(reached.contains(&mode), "{mode:?} is unreachable");
         }
@@ -322,12 +330,10 @@ mod tests {
     }
 
     #[test]
-    fn incoming_panel_enters_from_the_edge_the_swipe_pulls_from() {
-        assert_eq!(incoming_offset(SwipeDirection::Right), ("-100%", "0%"));
-        assert_eq!(incoming_offset(SwipeDirection::Left), ("100%", "0%"));
-        assert_eq!(incoming_offset(SwipeDirection::Down), ("0%", "-100%"));
-        assert_eq!(incoming_offset(SwipeDirection::Up), ("0%", "100%"));
+    fn settle_animation_matches_the_swipe_edge() {
         assert_eq!(settle_class(SwipeDirection::Right), "settle-from-left");
+        assert_eq!(settle_class(SwipeDirection::Left), "settle-from-right");
+        assert_eq!(settle_class(SwipeDirection::Down), "settle-from-top");
         assert_eq!(settle_class(SwipeDirection::Up), "settle-from-bottom");
     }
 
@@ -357,6 +363,20 @@ mod tests {
         );
         assert_eq!(detect_swipe(0.0, 120.0, config), Some(SwipeDirection::Down));
         assert_eq!(detect_swipe(0.0, -120.0, config), Some(SwipeDirection::Up));
+    }
+
+    #[test]
+    fn deliberate_swipe_checks_the_locked_axis_only() {
+        let config = SwipeConfig::default();
+        // Locked right: needs >= 48px horizontally and dominance over vertical travel.
+        assert!(deliberate_swipe(SwipeDirection::Right, 60.0, 10.0, config));
+        assert!(!deliberate_swipe(SwipeDirection::Right, 30.0, 0.0, config));
+        assert!(!deliberate_swipe(SwipeDirection::Right, 60.0, 50.0, config));
+        // A vertical drift cannot commit a horizontally locked gesture.
+        assert!(!deliberate_swipe(SwipeDirection::Right, 0.0, 120.0, config));
+        assert!(deliberate_swipe(SwipeDirection::Up, 5.0, -80.0, config));
+        assert!(deliberate_swipe(SwipeDirection::Down, 0.0, 90.0, config));
+        assert!(!deliberate_swipe(SwipeDirection::Left, 20.0, 0.0, config));
     }
 
     #[test]

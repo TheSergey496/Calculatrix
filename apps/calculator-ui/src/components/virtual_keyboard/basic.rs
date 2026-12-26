@@ -2,6 +2,9 @@
 //! a right-hand "science" column (powers and constants) so everyday scientific use never needs
 //! to leave Basic. The shared editing row (C, Backspace, (, ), =) is rendered once by the
 //! keyboard container below every mode, so it is not duplicated here.
+//!
+//! The `e` key is contextual (`InsertE`): after a numeric literal it begins a scientific-notation
+//! exponent; elsewhere it inserts Euler's constant.
 
 use crate::components::key_button::{KeyAction, KeyGrid, KeyKind, KeySpec};
 use dioxus::prelude::*;
@@ -26,7 +29,7 @@ pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec::new("0", KeyKind::Digit, KeyAction::Insert("0")),
     KeySpec::new(".", KeyKind::Digit, KeyAction::Insert(".")),
     KeySpec::new("+", KeyKind::Operator, KeyAction::Insert("+")),
-    KeySpec::new("e", KeyKind::Action, KeyAction::InsertMath("e")),
+    KeySpec::new("e", KeyKind::Action, KeyAction::InsertE),
 ];
 
 #[component]

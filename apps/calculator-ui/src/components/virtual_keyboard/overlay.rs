@@ -1,6 +1,7 @@
 //! Pure geometry for the grouped-key long-press overlay. No Dioxus imports, independently
-//! testable. Coordinates are relative to the keyboard surface (the overlay is rendered inside
-//! it), so clamping keeps the overlay on-screen without measuring the window.
+//! testable. Coordinates are viewport (client) coordinates: the overlay is rendered with
+//! `position: fixed`, anchored to the actual button rectangle and clamped to the viewport, so
+//! it is never clipped by the keyboard container and never lands off-screen.
 
 /// How long the pointer must stay down before the overlay opens.
 pub const HOLD_MS: u64 = 380;
@@ -12,8 +13,10 @@ pub const CELL: f64 = 56.0;
 pub const PAD: f64 = 6.0;
 /// Gap between the key and the overlay.
 pub const GAP: f64 = 10.0;
+/// Minimum margin kept between the overlay and the viewport edge.
+pub const MARGIN: f64 = 4.0;
 
-/// A rectangle in surface-relative coordinates.
+/// A rectangle in client (viewport) coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub x: f64,
@@ -22,7 +25,7 @@ pub struct Bounds {
     pub h: f64,
 }
 
-/// Computed overlay placement.
+/// Computed overlay placement (client coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayLayout {
     pub left: f64,
@@ -43,7 +46,7 @@ impl OverlayLayout {
         self.rows as f64 * CELL + 2.0 * PAD
     }
 
-    /// The rectangle of option `index`, in surface-relative coordinates.
+    /// The rectangle of option `index`, in client coordinates.
     #[must_use]
     pub fn option_rect(self, index: usize) -> Bounds {
         let col = index % self.cols;
@@ -57,24 +60,29 @@ impl OverlayLayout {
     }
 }
 
-/// Lay out `count` options above the anchor (below if there is no room), clamped horizontally
-/// inside the surface. Up to four options sit in one row; more wrap into rows of three.
+/// Lay out `count` options anchored to `button`, preferring directly above it and flipping
+/// below when there is no room. The overlay is centred on the button horizontally, then both
+/// axes are clamped inside `viewport`. Up to four options sit in one row; more wrap into rows
+/// of three.
 #[must_use]
-pub fn layout(anchor_x: f64, anchor_y: f64, surface: Bounds, count: usize) -> OverlayLayout {
+pub fn layout(button: Bounds, viewport: Bounds, count: usize) -> OverlayLayout {
     let count = count.max(1);
     let cols = if count <= 4 { count } else { 3 };
     let rows = count.div_ceil(cols);
     let width = cols as f64 * CELL + 2.0 * PAD;
     let height = rows as f64 * CELL + 2.0 * PAD;
 
-    let mut left = anchor_x - width / 2.0;
-    let max_left = (surface.w - width - 4.0).max(4.0);
-    left = left.clamp(4.0, max_left);
+    let min_left = viewport.x + MARGIN;
+    let max_left = (viewport.x + viewport.w - width - MARGIN).max(min_left);
+    let left = (button.x + button.w / 2.0 - width / 2.0).clamp(min_left, max_left);
 
-    let mut top = anchor_y - height - GAP;
-    if top < 4.0 {
-        top = (anchor_y + GAP).min((surface.h - height - 4.0).max(4.0));
+    let min_top = viewport.y + MARGIN;
+    let max_top = (viewport.y + viewport.h - height - MARGIN).max(min_top);
+    let mut top = button.y - height - GAP;
+    if top < min_top {
+        top = button.y + button.h + GAP;
     }
+    let top = top.clamp(min_top, max_top);
 
     OverlayLayout {
         left,
@@ -85,7 +93,7 @@ pub fn layout(anchor_x: f64, anchor_y: f64, surface: Bounds, count: usize) -> Ov
     }
 }
 
-/// Which option (if any) contains the point, in surface-relative coordinates.
+/// Which option (if any) contains the point, in client coordinates.
 #[must_use]
 pub fn hit_test(layout: OverlayLayout, x: f64, y: f64) -> Option<usize> {
     for index in 0..layout.count {
@@ -99,50 +107,76 @@ pub fn hit_test(layout: OverlayLayout, x: f64, y: f64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::Bounds;
-    use super::{CELL, PAD, hit_test, layout};
+    use super::{Bounds, CELL, GAP, MARGIN, hit_test, layout};
 
-    fn surface() -> Bounds {
+    fn viewport() -> Bounds {
         Bounds {
             x: 0.0,
             y: 0.0,
             w: 400.0,
-            h: 320.0,
+            h: 800.0,
+        }
+    }
+
+    fn button(x: f64, y: f64) -> Bounds {
+        Bounds {
+            x,
+            y,
+            w: 64.0,
+            h: 56.0,
         }
     }
 
     #[test]
     fn single_row_for_up_to_four_options() {
-        let l = layout(200.0, 250.0, surface(), 4);
+        let l = layout(button(168.0, 600.0), viewport(), 4);
         assert_eq!(l.cols, 4);
         assert_eq!(l.rows, 1);
     }
 
     #[test]
     fn six_options_wrap_into_two_rows_of_three() {
-        let l = layout(200.0, 250.0, surface(), 6);
+        let l = layout(button(168.0, 600.0), viewport(), 6);
         assert_eq!(l.cols, 3);
         assert_eq!(l.rows, 2);
     }
 
     #[test]
-    fn overlay_is_clamped_inside_the_surface() {
-        let l = layout(5.0, 250.0, surface(), 6);
-        assert!(l.left >= 4.0);
-        assert!(l.left + l.width() <= surface().w);
-        let r = layout(395.0, 250.0, surface(), 4);
-        assert!(r.left + r.width() <= surface().w);
+    fn overlay_is_centred_on_the_button_and_preferred_above() {
+        let b = button(168.0, 600.0);
+        let l = layout(b, viewport(), 4);
+        let centre = b.x + b.w / 2.0;
+        assert!((l.left + l.width() / 2.0 - centre).abs() < 1e-9);
+        assert!(l.top + l.height() <= b.y - GAP + 1e-9);
+    }
+
+    #[test]
+    fn overlay_is_clamped_horizontally_inside_the_viewport() {
+        let l = layout(button(-20.0, 600.0), viewport(), 6);
+        assert!(l.left >= MARGIN);
+        assert!(l.left + l.width() <= viewport().w - MARGIN + 1e-9);
+        let r = layout(button(380.0, 600.0), viewport(), 4);
+        assert!(r.left + r.width() <= viewport().w - MARGIN + 1e-9);
     }
 
     #[test]
     fn overlay_flips_below_near_the_top() {
-        let l = layout(200.0, 10.0, surface(), 3);
-        assert!(l.top > 10.0);
+        let b = button(168.0, 8.0);
+        let l = layout(b, viewport(), 3);
+        assert!(l.top >= b.y + b.h + GAP - 1e-9);
+    }
+
+    #[test]
+    fn overlay_stays_inside_the_viewport_vertically() {
+        // A tall overlay near the bottom must not extend past the viewport.
+        let l = layout(button(168.0, 760.0), viewport(), 6);
+        assert!(l.top >= MARGIN);
+        assert!(l.top + l.height() <= viewport().h - MARGIN + 1e-9);
     }
 
     #[test]
     fn hit_test_finds_the_right_cell() {
-        let l = layout(200.0, 250.0, surface(), 6);
+        let l = layout(button(168.0, 600.0), viewport(), 6);
         let rect = l.option_rect(4);
         let cx = rect.x + CELL / 2.0;
         let cy = rect.y + CELL / 2.0;
@@ -152,11 +186,10 @@ mod tests {
 
     #[test]
     fn option_rects_tile_without_overlap() {
-        let l = layout(200.0, 250.0, surface(), 6);
+        let l = layout(button(168.0, 600.0), viewport(), 6);
         let a = l.option_rect(0);
         let b = l.option_rect(1);
         assert!((b.x - (a.x + CELL)).abs() < f64::EPSILON);
         assert!(a.w >= 44.0 && a.h >= 44.0);
-        let _ = PAD;
     }
 }

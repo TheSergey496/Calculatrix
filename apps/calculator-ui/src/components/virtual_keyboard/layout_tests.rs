@@ -1,10 +1,10 @@
 //! Structural guarantees for the persistent shared row and the per-mode key tables. Phase Two
 //! makes Calculus live and groups related operations behind long-press keys; these tests guard
 //! the allocation (no shared-control duplication, grouped defaults are templates, future keys
-//! stay disabled) without a DOM harness.
+//! stay disabled, no ordinary variable keys in Calculus) without a DOM harness.
 
 use super::{basic, calculus, equations, matrices, shared_row::SHARED_ROW};
-use crate::components::key_button::{KeyAction, KeySpec};
+use crate::components::key_button::{KeyAction, KeyKind, KeySpec};
 
 fn is_shared(action: KeyAction) -> bool {
     matches!(
@@ -43,7 +43,7 @@ fn calculus_has_live_keys_and_only_clearly_later_futures() {
         .iter()
         .filter(|key| key.action != KeyAction::Future)
         .count();
-    assert!(live >= 10, "calculus must expose its required categories");
+    assert!(live >= 9, "calculus must expose its required categories");
     for key in calculus::KEYS {
         if key.action == KeyAction::Future {
             assert!(
@@ -59,6 +59,19 @@ fn calculus_has_live_keys_and_only_clearly_later_futures() {
 }
 
 #[test]
+fn calculus_has_no_ordinary_variable_keys() {
+    // Ordinary variables are not permanent Calculus keys; the index is inserted contextually.
+    for key in calculus::KEYS {
+        assert_ne!(key.kind, KeyKind::Variable, "unexpected variable key {}", key.label);
+        assert!(
+            !matches!(key.label, "x" | "y" | "z"),
+            "ordinary variable key {} must not appear in Calculus",
+            key.label
+        );
+    }
+}
+
+#[test]
 fn grouped_defaults_insert_templates() {
     for key in calculus::KEYS {
         if let KeyAction::Grouped(spec) = key.action {
@@ -70,7 +83,7 @@ fn grouped_defaults_insert_templates() {
 }
 
 #[test]
-fn basic_gains_powers_and_constants() {
+fn basic_gains_powers_constants_and_contextual_e() {
     let templates: Vec<&str> = basic::KEYS
         .iter()
         .filter_map(|key| match key.action {
@@ -81,18 +94,14 @@ fn basic_gains_powers_and_constants() {
     assert!(templates.contains(&"^2"));
     assert!(templates.contains(&"^"));
     assert!(templates.contains(&"pi"));
-    assert!(templates.contains(&"e"));
+    // The `e` key is contextual (exponent marker vs Euler), not a plain InsertMath template.
+    assert!(basic::KEYS.iter().any(|key| key.action == KeyAction::InsertE));
 }
 
 #[test]
-fn advanced_modes_have_disjoint_labels() {
-    use crate::components::key_button::{KeyKind, KeySpec};
-    use crate::components::virtual_keyboard::{calculus, equations, matrices};
-
-    // Phase Two turned Calculus into a live keyboard: its variable group ("x") and power group
-    // ("x²") deliberately cover symbols that Equations still sketches as disabled P3 placeholders.
-    // The invariant that still matches the design is that the *planned* (Future) keys of the
-    // advanced modes stay disjoint, so no upcoming operation is double-booked across modes.
+fn advanced_modes_have_disjoint_planned_labels() {
+    // The invariant that matches the design is that the *planned* (Future) keys of the advanced
+    // modes stay disjoint, so no upcoming operation is double-booked across modes.
     let modes: [&[KeySpec]; 3] = [equations::KEYS, calculus::KEYS, matrices::KEYS];
     let planned: [Vec<&str>; 3] = modes.map(|keys| {
         keys.iter()

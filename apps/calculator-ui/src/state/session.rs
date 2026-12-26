@@ -87,6 +87,24 @@ impl SessionState {
         self.buffer.write().insert_template(template);
     }
 
+    /// Contextual `e`: exponent marker after a numeric literal, Euler's constant elsewhere.
+    pub fn insert_e(&mut self) {
+        self.buffer.write().insert_e();
+    }
+
+    /// The bound summation/product index at the caret, if the caret is inside a body.
+    #[must_use]
+    pub fn bound_index(&self) -> Option<char> {
+        calc_application::bound_index_at(&self.text(), self.caret().offset)
+    }
+
+    /// Insert a reference to the current bound index into the body at the caret.
+    pub fn insert_bound_index(&mut self) {
+        if let Some(name) = self.bound_index() {
+            self.buffer.write().insert_template(&name.to_string());
+        }
+    }
+
     pub fn backspace(&mut self) {
         self.buffer.write().backspace();
     }

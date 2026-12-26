@@ -1,11 +1,12 @@
 //! Key specs and the key button. Plain keys dispatch an action on click; grouped keys add a
-//! long-press overlay (handled with the keyboard surface) plus keyboard accessibility. A subtle
-//! `+` marks grouped keys. All clicks respect the post-swipe suppression flag.
+//! long-press overlay (anchored to the measured button rectangle) plus keyboard accessibility.
+//! A subtle `+` marks grouped keys. All clicks respect the per-gesture suppression flag.
 
 use crate::components::virtual_keyboard::overlay::{self, Bounds};
-use crate::state::keyboard::{ActiveOverlay, Hold};
+use crate::state::keyboard::{ActiveOverlay, Gesture, Hold};
 use crate::state::{KeyboardState, SessionState};
 use dioxus::prelude::*;
+use std::rc::Rc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ impl GroupSpec {
 pub enum KeyAction {
     Insert(&'static str),
     InsertMath(&'static str),
+    InsertE,
     Grouped(&'static GroupSpec),
     Backspace,
     Clear,
@@ -113,6 +115,7 @@ fn dispatch(mut session: SessionState, action: KeyAction) {
     match action {
         KeyAction::Insert(text) => session.insert(text),
         KeyAction::InsertMath(text) => session.insert_template(text),
+        KeyAction::InsertE => session.insert_e(),
         KeyAction::Backspace => session.backspace(),
         KeyAction::Clear => session.clear(),
         KeyAction::ToggleSign => session.toggle_sign(),
@@ -163,41 +166,35 @@ pub fn KeyButton(spec: KeySpec) -> Element {
 fn GroupedKey(spec: KeySpec, group: &'static GroupSpec) -> Element {
     let mut keyboard = use_context::<KeyboardState>();
     let mut session = use_context::<SessionState>();
+    let mut node = use_signal(|| None::<Rc<MountedData>>);
     let class = key_class(spec.kind);
 
     rsx! {
         button {
             class: "{class} is-grouped",
+            onmounted: move |event| {
+                node.set(Some(event.data()));
+            },
             onpointerdown: move |event| {
-                let point = event.client_coordinates();
                 let pid = event.pointer_id();
-                let surface = (keyboard.surface)().unwrap_or(Bounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
-                let anchor_x = point.x - surface.x;
-                let anchor_y = point.y - surface.y;
                 keyboard.hold.set(Some(Hold {
                     spec: group,
                     pointer_id: pid,
-                    anchor_x,
-                    anchor_y,
-                    moved: false,
                 }));
                 spawn(async move {
                     tokio::time::sleep(Duration::from_millis(overlay::HOLD_MS)).await;
                     let Some(hold) = (keyboard.hold)() else { return };
-                    if hold.pointer_id != pid || hold.moved {
+                    if hold.pointer_id != pid {
                         return;
                     }
-                    let surface = (keyboard.surface)()
-                        .unwrap_or(Bounds { x: 0.0, y: 0.0, w: 400.0, h: 320.0 });
-                    let layout = overlay::layout(hold.anchor_x, hold.anchor_y, surface, group.options.len());
-                    keyboard.cancel();
-                    keyboard.hold.set(None);
-                    keyboard.overlay.set(Some(ActiveOverlay {
-                        spec: group,
-                        layout,
-                        selected: Some(0),
-                        pointer_id: pid,
-                    }));
+                    // Only a still-pending press can become a long-press; a locked swipe cannot.
+                    if !matches!(
+                        (keyboard.gesture)(),
+                        Gesture::Pending { pointer_id, .. } if pointer_id == pid
+                    ) {
+                        return;
+                    }
+                    open_overlay_measured(keyboard, group, (node)(), pid).await;
                 });
             },
             onclick: move |_| {
@@ -210,12 +207,70 @@ fn GroupedKey(spec: KeySpec, group: &'static GroupSpec) -> Element {
                 session.insert_template(group.options[0].template);
             },
             onkeydown: move |event| {
-                grouped_keydown(event, keyboard, session, group);
+                grouped_keydown(event, keyboard, session, group, node);
             },
             span { class: "key-group-indicator", "+" }
             "{spec.label}"
         }
     }
+}
+
+/// Measure the viewport fresh (falling back to the last known rectangle), so the overlay is
+/// clamped to the actual visible area even after rotation or a mobile URL-bar resize.
+async fn measure_viewport(mut keyboard: KeyboardState) -> Bounds {
+    if let Some(root) = (keyboard.root_node)()
+        && let Ok(rect) = root.get_client_rect().await
+    {
+        let viewport = Bounds {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            w: rect.size.width,
+            h: rect.size.height,
+        };
+        keyboard.viewport.set(viewport);
+        return viewport;
+    }
+    (keyboard.viewport)()
+}
+
+/// A conservative anchor used only if the button rectangle cannot be measured (e.g. keyboard
+/// accessibility before mount): a key-sized box in the lower-middle of the viewport.
+fn fallback_button(viewport: Bounds) -> Bounds {
+    Bounds {
+        x: viewport.x + viewport.w / 2.0 - overlay::CELL / 2.0,
+        y: viewport.y + viewport.h * 0.7,
+        w: overlay::CELL,
+        h: overlay::CELL,
+    }
+}
+
+/// Measure the button and viewport, then open the overlay anchored to the button.
+async fn open_overlay_measured(
+    mut keyboard: KeyboardState,
+    group: &'static GroupSpec,
+    node: Option<Rc<MountedData>>,
+    pointer_id: i32,
+) {
+    let viewport = measure_viewport(keyboard).await;
+    let button = if let Some(data) = node
+        && let Ok(rect) = data.get_client_rect().await
+    {
+        Bounds {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            w: rect.size.width,
+            h: rect.size.height,
+        }
+    } else {
+        fallback_button(viewport)
+    };
+    let layout = overlay::layout(button, viewport, group.options.len());
+    keyboard.open_overlay(ActiveOverlay {
+        spec: group,
+        layout,
+        selected: Some(0),
+        pointer_id,
+    });
 }
 
 /// Keyboard accessibility for grouped keys: Enter/Space inserts the primary (or commits the
@@ -225,6 +280,7 @@ fn grouped_keydown(
     mut keyboard: KeyboardState,
     mut session: SessionState,
     group: &'static GroupSpec,
+    node: Signal<Option<Rc<MountedData>>>,
 ) {
     let key = event.key();
     let count = group.options.len();
@@ -235,7 +291,7 @@ fn grouped_keydown(
             if let Some(index) = active.selected {
                 session.insert_template(group.options[index].template);
             }
-            keyboard.overlay.set(None);
+            keyboard.finish_overlay();
         } else {
             session.insert_template(group.options[0].template);
         }
@@ -256,25 +312,13 @@ fn grouped_keydown(
                 active.selected = Some(next);
                 keyboard.overlay.set(Some(active));
             } else {
-                let surface = (keyboard.surface)().unwrap_or(Bounds {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 400.0,
-                    h: 320.0,
-                });
-                let layout = overlay::layout(surface.w / 2.0, surface.h / 2.0, surface, count);
-                keyboard.overlay.set(Some(ActiveOverlay {
-                    spec: group,
-                    layout,
-                    selected: Some(0),
-                    pointer_id: -1,
-                }));
+                spawn(open_overlay_measured(keyboard, group, (node)(), -1));
             }
         }
         Key::Escape => {
             if (keyboard.overlay)().is_some() {
                 event.prevent_default();
-                keyboard.overlay.set(None);
+                keyboard.finish_overlay();
             }
         }
         _ => {}

@@ -1,5 +1,6 @@
 //! The active input line: renders the editable notation and accepts physical-keyboard input.
 //! Desktop `Delete` is forward delete; `Escape` clears; letters insert variables/constants.
+//! `e`/`E` use the contextual insert (exponent marker after a number, Euler elsewhere).
 
 use crate::components::expression_display::ExpressionDisplay;
 use crate::platform::HAS_PHYSICAL_KEYBOARD;
@@ -89,9 +90,9 @@ fn handle_key(event: Event<KeyboardData>, mut session: SessionState) {
                 } else if matches!(c, 'x' | 'y' | 'z' | 'k' | 'n' | 't') {
                     event.prevent_default();
                     session.insert_template(&c.to_string());
-                } else if c == 'e' {
+                } else if matches!(c, 'e' | 'E') {
                     event.prevent_default();
-                    session.insert_template("e");
+                    session.insert_e();
                 } else if c == 'i' {
                     event.prevent_default();
                     session.insert_template("i");

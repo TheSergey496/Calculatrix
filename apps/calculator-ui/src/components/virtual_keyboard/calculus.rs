@@ -1,8 +1,12 @@
-//! Calculus mode: structure insertion. Ten live keys cover derivatives, differentials,
-//! summations, products, trig (forward + inverse), powers, constants, infinity and variables;
-//! related variants live behind long-press overlays. Five honest `Future` placeholders mark
+//! Calculus mode: structure insertion. Nine live keys cover derivatives, differentials,
+//! summations, products, trig (forward + inverse), powers, constants and infinity; related
+//! variants live behind long-press overlays. Five honest `Future` placeholders mark
 //! clearly-later operations. Numeric entry and arithmetic use Basic (swipe down) with the
 //! expression and cursor preserved — keeping this mode purposeful and its keys large.
+//!
+//! Ordinary variable keys (`x`, `y`, `z`, …) are intentionally absent: variables remain fully
+//! supported by the expression model and parser, are reachable from other modes and desktop
+//! typing, and a summation/product index is inserted through the contextual cursor-bar key.
 //!
 //! The shared editing row is rendered by the keyboard container, not here.
 
@@ -63,15 +67,6 @@ const CONSTANTS: &[GroupOption] = &[
     GroupOption::new("i", "i"),
 ];
 
-const VARIABLES: &[GroupOption] = &[
-    GroupOption::new("x", "x"),
-    GroupOption::new("y", "y"),
-    GroupOption::new("z", "z"),
-    GroupOption::new("k", "k"),
-    GroupOption::new("n", "n"),
-    GroupOption::new("t", "t"),
-];
-
 const DERIVATIVE_GROUP: GroupSpec = GroupSpec::new("d/dx", KeyKind::Action, DERIVATIVES);
 const DIFFERENTIAL_GROUP: GroupSpec = GroupSpec::new("dx", KeyKind::Action, DIFFERENTIALS);
 const SUM_GROUP: GroupSpec = GroupSpec::new("\u{2211}", KeyKind::Action, SUMS);
@@ -80,19 +75,17 @@ const TRIG_GROUP: GroupSpec = GroupSpec::new("sin", KeyKind::Action, TRIG);
 const INV_TRIG_GROUP: GroupSpec = GroupSpec::new("sin\u{207b}\u{00b9}", KeyKind::Action, INV_TRIG);
 const POWER_GROUP: GroupSpec = GroupSpec::new("x\u{00b2}", KeyKind::Action, POWERS);
 const CONSTANT_GROUP: GroupSpec = GroupSpec::new("\u{03c0}", KeyKind::Action, CONSTANTS);
-const VARIABLE_GROUP: GroupSpec = GroupSpec::new("x", KeyKind::Variable, VARIABLES);
 
 pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec::grouped(&DERIVATIVE_GROUP),
     KeySpec::grouped(&DIFFERENTIAL_GROUP),
     KeySpec::grouped(&SUM_GROUP),
     KeySpec::grouped(&PROD_GROUP),
+    KeySpec::new("\u{221e}", KeyKind::Action, KeyAction::InsertMath("inf")),
     KeySpec::grouped(&TRIG_GROUP),
     KeySpec::grouped(&INV_TRIG_GROUP),
     KeySpec::grouped(&POWER_GROUP),
     KeySpec::grouped(&CONSTANT_GROUP),
-    KeySpec::new("\u{221e}", KeyKind::Action, KeyAction::InsertMath("inf")),
-    KeySpec::grouped(&VARIABLE_GROUP),
     KeySpec::future("lim"),
     KeySpec::future("\u{222b}"),
     KeySpec::future("\u{222c}"),
