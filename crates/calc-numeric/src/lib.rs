@@ -6,13 +6,20 @@
 use calc_domain::{BinaryOp, CalcError, Expr, Precision};
 
 /// Evaluates a parsed expression to a real number, unrounded.
+///
+/// The editing-only nodes (`Hole`, `Invalid`, `Seq`) are rejected: they exist so the renderer
+/// can show incomplete or malformed input, never so it can be evaluated. Evaluation always
+/// runs on the strict parser's output, which never contains them; these arms keep the match
+/// exhaustive and make the rendering/evaluation separation explicit.
 // Exact float comparison is intentional: only a true zero denominator is an error.
 #[allow(clippy::float_cmp)]
 pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
     match expr {
         Expr::Number { value, .. } => Ok(*value),
-        // A hole only ever comes from the display-tolerant parser; it is not a value.
+        // A hole only ever comes from the total editing parser; it is not a value.
         Expr::Hole { .. } => Err(CalcError::UnexpectedEnd),
+        Expr::Invalid { span } => Err(CalcError::UnexpectedCharacter { at: span.start }),
+        Expr::Seq { span, .. } => Err(CalcError::ExpectedOperator { at: span.start }),
         Expr::Neg { operand, .. } => Ok(-evaluate(operand)?),
         Expr::Binary {
             op,
@@ -102,7 +109,7 @@ fn trim_decimal_zeros(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{evaluate, format_real, round_real};
-    use calc_domain::{CalcError, Precision};
+    use calc_domain::{CalcError, Expr, Precision, Span};
     use calc_parser::parse;
 
     fn calc(input: &str) -> Result<String, CalcError> {
@@ -197,5 +204,22 @@ mod tests {
         assert_eq!(format_real(f64::INFINITY, p), "\u{221e}");
         assert_eq!(format_real(f64::NEG_INFINITY, p), "-\u{221e}");
         assert_eq!(format_real(-0.0, p), "0");
+    }
+
+    #[test]
+    fn editing_only_nodes_are_not_values() {
+        let point = Span::new(0, 0);
+        assert!(evaluate(&Expr::Hole { span: point }).is_err());
+        assert!(evaluate(&Expr::Invalid { span: point }).is_err());
+        assert!(
+            evaluate(&Expr::Seq {
+                items: vec![Expr::Number {
+                    value: 1.0,
+                    span: point,
+                }],
+                span: point,
+            })
+            .is_err()
+        );
     }
 }

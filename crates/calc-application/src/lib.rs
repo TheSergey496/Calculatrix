@@ -425,11 +425,14 @@ fn innermost_region(
                 None
             }
         }
+        Expr::Seq { items, .. } => items
+            .iter()
+            .find_map(|item| innermost_region(item, offset, exclude_slash)),
         _ => None,
     }
 }
 
-/// The division node whose `/` sits at `slash`, if the tolerant parse still contains it.
+/// The division node whose `/` sits at `slash`, if the editing parse still contains it.
 fn find_div(expr: &Expr, slash: usize) -> Option<&Expr> {
     match expr {
         Expr::Binary {
@@ -445,6 +448,7 @@ fn find_div(expr: &Expr, slash: usize) -> Option<&Expr> {
             find_div(lhs, slash).or_else(|| find_div(rhs, slash))
         }
         Expr::Neg { operand, .. } => find_div(operand, slash),
+        Expr::Seq { items, .. } => items.iter().find_map(|item| find_div(item, slash)),
         _ => None,
     }
 }
@@ -489,9 +493,7 @@ fn mapped_index(index: usize, insertions: &[(usize, &str)]) -> usize {
 /// original content plus the insertion. This is the structure-preservation check: if it fails,
 /// the operator would escape the region and the region must be grouped instead.
 fn region_preserved(region: FractionRegion, after: &str, insertions: &[(usize, &str)]) -> bool {
-    let Ok(expr) = calc_parser::parse_incomplete(after) else {
-        return false;
-    };
+    let expr = calc_parser::parse_editing(after);
     let Some(Expr::Binary { lhs, rhs, .. }) =
         find_div(&expr, mapped_index(region.slash, insertions))
     else {
@@ -521,9 +523,7 @@ fn insert_preserving_fractions(
     if !text.contains(['+', '-', '*', '/']) {
         return (plain, plain_cursor);
     }
-    let Ok(before) = calc_parser::parse_incomplete(source) else {
-        return (plain, plain_cursor);
-    };
+    let before = calc_parser::parse_editing(source);
     let exclude = edge.and_then(|e| edge_slash(source, e));
     let Some(region) = innermost_region(&before, cursor, exclude) else {
         return (plain, plain_cursor);
@@ -590,14 +590,16 @@ const fn class_of(kind: TokenKind) -> TokenClass {
 }
 
 /// Notation for history rows and the active line: a real fraction node for every division,
-/// including one whose denominator is still empty. Uses the display-tolerant parser so a
-/// freshly typed `/` renders vertically immediately; evaluation still uses the strict parser.
+/// including one whose denominator is still empty.
+///
+/// Built from the *total* editing parser, so every intermediate editing state — incomplete,
+/// malformed or impossible to evaluate — lowers to a structured tree. There is no plain-text
+/// fallback: rendering never depends on the strict parser accepting the input or on successful
+/// evaluation. A freshly typed `/` renders vertically immediately; evaluation still uses the
+/// strict parser.
 #[must_use]
 pub fn notation(input: &str) -> Notation {
-    match calc_parser::parse_incomplete(input) {
-        Ok(expr) => lower(&expr, input),
-        Err(_) => row(text_nodes(input, Span::new(0, input.len()))),
-    }
+    lower(&calc_parser::parse_editing(input), input)
 }
 
 /// Active-line notation with an interior caret at `cursor` (no fraction edge).
@@ -759,6 +761,30 @@ fn lower(expr: &Expr, source: &str) -> Notation {
             class: TokenClass::Number,
             span: *span,
         },
+        // Unattachable source is preserved verbatim and styled as invalid, never dropped.
+        Expr::Invalid { span } => {
+            let mut parts = text_nodes(source, *span);
+            for part in &mut parts {
+                if let Notation::Text { class, .. } = part {
+                    *class = TokenClass::Invalid;
+                }
+            }
+            row(parts)
+        }
+        // Adjacent fragments with no grammatical join: lower each item and keep the gaps
+        // (operators, parentheses, whitespace) between them verbatim, in source order.
+        Expr::Seq { items, span } => {
+            let mut parts = Vec::new();
+            let mut cursor = span.start;
+            for item in items {
+                let inner = item.span();
+                parts.extend(text_nodes(source, Span::new(cursor, inner.start)));
+                parts.push(lower(item, source));
+                cursor = inner.end;
+            }
+            parts.extend(text_nodes(source, Span::new(cursor, span.end)));
+            row(parts)
+        }
         Expr::Neg { operand, .. } => {
             let inner = operand.span();
             let mut parts = text_nodes(source, Span::new(span.start, inner.start));
@@ -1019,6 +1045,44 @@ fn resolve_edge(input: &str, offset: usize, side: EdgeSide) -> Cursor {
     walk(&notation(input), &[], offset, side).unwrap_or_else(|| Cursor::at(offset))
 }
 
+/// The caret position produced by tapping the rendered symbol that covers `symbol`: the
+/// boundary immediately *after* that symbol in the logical insertion order.
+///
+/// This is defined against the same ordered insertion positions the cursor keys walk, so it
+/// generalises to every notation rather than offsetting individual symbols:
+///
+/// * For an ordinary symbol the result is the next character boundary (`tap 5 in 15 -> 15|`).
+/// * For a symbol inside a numerator or denominator the result stays inside that region, after
+///   the symbol — never after the whole fraction.
+/// * For a symbol immediately before a fraction the result is the fraction's before-edge, so
+///   typing continues at the surrounding level rather than diving into the numerator.
+/// * Tapping an empty slot (a hole) targets the slot itself.
+///
+/// The returned [`Cursor`] may carry a fraction edge; pass it to [`InputBuffer::set_caret`].
+#[must_use]
+pub fn cursor_after_symbol(input: &str, symbol: Span) -> Cursor {
+    let positions = insertion_positions(input);
+    if symbol.start == symbol.end {
+        // An empty insertion slot: the caret belongs in the slot itself (the interior position
+        // at that offset, which precedes any fraction edge sharing the offset).
+        if let Some(slot) = positions
+            .iter()
+            .find(|p| p.edge.is_none() && p.offset == symbol.start)
+        {
+            return slot.clone();
+        }
+        return Cursor::at(symbol.start);
+    }
+    // Insertion positions are in non-decreasing source order. The boundary immediately before
+    // the symbol is the last position at or before its start; the next position is the boundary
+    // immediately after it.
+    let before = positions.iter().rposition(|p| p.offset <= symbol.start);
+    match before {
+        Some(index) if index + 1 < positions.len() => positions[index + 1].clone(),
+        _ => Cursor::at(symbol.end.min(input.len())),
+    }
+}
+
 /// Evaluates, rounds to `precision`, records history, and leaves the rounded answer in the
 /// buffer so chaining continues from exactly what is on screen.
 pub fn submit(
@@ -1079,9 +1143,10 @@ pub fn recall_result(history: &[HistoryEntry], index: usize, buffer: &mut InputB
 #[cfg(test)]
 mod tests {
     use super::{
-        Cursor, EdgeSide, HistoryEntry, InputBuffer, Notation, Outcome, Precision, display_tokens,
-        edge_after, edge_before, editable_notation, editable_notation_at, evaluate,
-        insertion_positions, notation, recall, recall_result, submit,
+        Cursor, EdgeSide, HistoryEntry, InputBuffer, Notation, Outcome, Precision, Span,
+        cursor_after_symbol, display_tokens, edge_after, edge_before, editable_notation,
+        editable_notation_at, evaluate, insertion_positions, notation, recall, recall_result,
+        submit,
     };
 
     const LIMIT: usize = 200;
@@ -1634,5 +1699,224 @@ mod tests {
         assert_eq!(buffer.text(), text);
         assert_eq!(rendered(buffer.text()), "(6+7)/(9*8)");
         assert_value(buffer.text(), 13.0 / 72.0, P);
+    }
+
+    // ---- resilient rendering of incomplete / malformed input ------------------------------
+
+    #[test]
+    fn malformed_expressions_never_collapse_to_plain_text() {
+        // The reported failure: a malformed tail used to drop the whole expression to a flat
+        // string. The fraction must survive and every operator must remain visible.
+        assert_eq!(rendered("5/6 ++++"), "(5)/(6) ++++");
+        assert!(matches!(notation("5/6 ++++"), Notation::Row(_)));
+        assert_eq!(rendered("5/(6+"), "(5)/((6+)");
+        assert_eq!(rendered("(5/6)/(+)"), "((5)/(6))/(+)");
+        assert_eq!(rendered("6/(9/(/))"), "(6)/((9)/(()/()))");
+        assert_eq!(rendered("5//6 +++"), "((5)/())/(6) +++");
+    }
+
+    #[test]
+    fn incomplete_examples_render_structurally() {
+        assert_eq!(rendered("+"), "+");
+        assert_eq!(rendered("5+"), "5+");
+        assert_eq!(rendered("+5"), "+5");
+        assert_eq!(rendered("5/"), "(5)/()");
+        assert_eq!(rendered("/5"), "()/(5)");
+        assert_eq!(rendered("(5+6"), "(5+6");
+        assert_eq!(rendered("()"), "()");
+        assert_eq!(rendered("5 * /"), "(5 * )/()");
+        assert_eq!(rendered("2 3"), "2 3");
+        assert_eq!(rendered("2..3"), "2..3");
+        assert_eq!(rendered("2+3)"), "2+3)");
+    }
+
+    #[test]
+    fn empty_group_keeps_parentheses_and_an_editable_slot() {
+        assert_eq!(caret_at("()", 1), "(|)");
+        let mut buffer = InputBuffer::new();
+        buffer.replace("()");
+        buffer.set_cursor(1);
+        buffer.insert("5");
+        assert_eq!(buffer.text(), "(5)");
+        assert_value(buffer.text(), 5.0, P);
+    }
+
+    #[test]
+    fn notation_without_fractions_round_trips_the_source_exactly() {
+        for input in [
+            "+",
+            "5+",
+            "+5",
+            "5 * ",
+            "2 3",
+            "2..3",
+            "abc",
+            "2+3)",
+            "(5+6",
+            "15 + 16",
+            "  12 + 34  ",
+        ] {
+            assert_eq!(rendered(input), input, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn every_intermediate_state_is_navigable() {
+        for input in [
+            "+",
+            "5+",
+            "+5",
+            "5/6 ++++",
+            "5 * /",
+            "(5+6",
+            "()",
+            "5/(6+",
+            "(5/6)/(+)",
+            "2 3",
+            "2..3",
+            "2+3)",
+            "6/(9/(/))",
+        ] {
+            let positions = insertion_positions(input);
+            assert!(!positions.is_empty(), "{input:?}");
+            for caret in &positions {
+                assert!(
+                    input.is_char_boundary(caret.offset),
+                    "{input:?}: offset {} not a boundary",
+                    caret.offset
+                );
+            }
+            let mut buffer = InputBuffer::new();
+            buffer.replace(input);
+            buffer.home();
+            let mut seen = vec![buffer.caret()];
+            for _ in 0..positions.len() - 1 {
+                buffer.move_right();
+                seen.push(buffer.caret());
+            }
+            assert_eq!(seen, positions, "{input:?}");
+            assert!(buffer.at_end());
+        }
+    }
+
+    #[test]
+    fn completing_an_incomplete_fraction_restores_evaluation() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("5/(6+");
+        // Still a structured fraction while incomplete.
+        assert_eq!(rendered(buffer.text()), "(5)/((6+)");
+        buffer.replace("5/(6+2)");
+        assert_eq!(rendered(buffer.text()), "(5)/(6+2)");
+        assert_value(buffer.text(), 0.625, P);
+        // Filling an empty denominator slot keeps the fraction and evaluates.
+        buffer.replace("5/");
+        buffer.set_cursor(2);
+        buffer.insert("8");
+        assert_eq!(buffer.text(), "5/8");
+        assert_value(buffer.text(), 0.625, P);
+    }
+
+    #[test]
+    fn malformed_input_stays_editable_at_a_hole() {
+        let mut buffer = InputBuffer::new();
+        buffer.replace("5/6 ++++");
+        buffer.end();
+        // The caret rests in the trailing empty slot; typing a digit fills it.
+        buffer.insert("7");
+        assert_eq!(buffer.text(), "5/6 ++++7");
+        assert_eq!(rendered(buffer.text()), "(5)/(6) ++++7");
+        // And the fraction is still present and editable.
+        buffer.set_cursor(1);
+        buffer.insert("+1");
+        assert_eq!(buffer.text(), "(5+1)/6 ++++7");
+    }
+
+    // ---- touch cursor placement: caret lands after the tapped symbol ----------------------
+
+    #[test]
+    fn tapping_a_symbol_places_the_caret_after_it() {
+        // The acceptance table for `15 + 16`.
+        assert_eq!(
+            cursor_after_symbol("15 + 16", Span::new(0, 1)),
+            Cursor::at(1)
+        );
+        assert_eq!(
+            cursor_after_symbol("15 + 16", Span::new(1, 2)),
+            Cursor::at(2)
+        );
+        assert_eq!(
+            cursor_after_symbol("15 + 16", Span::new(3, 4)),
+            Cursor::at(4)
+        );
+        assert_eq!(
+            cursor_after_symbol("15 + 16", Span::new(5, 6)),
+            Cursor::at(6)
+        );
+        assert_eq!(
+            cursor_after_symbol("15 + 16", Span::new(6, 7)),
+            Cursor::at(7)
+        );
+        // Operators and parentheses follow the same rule.
+        assert_eq!(cursor_after_symbol("(2+3)", Span::new(0, 1)), Cursor::at(1));
+        assert_eq!(cursor_after_symbol("(2+3)", Span::new(2, 3)), Cursor::at(3));
+        assert_eq!(cursor_after_symbol("(2+3)", Span::new(4, 5)), Cursor::at(5));
+    }
+
+    #[test]
+    fn tapping_inside_a_fraction_stays_inside_its_region() {
+        // `1+23/45`: numerator is 23 (offsets 2..4), denominator 45 (offsets 5..7).
+        // Tapping the last numerator digit lands at the numerator end, inside the numerator.
+        assert_eq!(
+            cursor_after_symbol("1+23/45", Span::new(3, 4)),
+            Cursor::at(4)
+        );
+        // Tapping the last denominator digit lands at the denominator end, inside it.
+        assert_eq!(
+            cursor_after_symbol("1+23/45", Span::new(6, 7)),
+            Cursor::at(7)
+        );
+        // Tapping the first numerator digit lands after it, still inside the numerator.
+        assert_eq!(
+            cursor_after_symbol("1+23/45", Span::new(2, 3)),
+            Cursor::at(3)
+        );
+        // Tapping the operator before the fraction lands on the fraction's before-edge.
+        let plus = cursor_after_symbol("1+23/45", Span::new(1, 2));
+        assert_eq!(plus.offset, 2);
+        assert_eq!(plus.edge.unwrap().side, EdgeSide::Before);
+        // Nested fraction: tapping inside the inner numerator stays in the inner numerator.
+        let nested = cursor_after_symbol("1/(2/3)", Span::new(3, 4));
+        assert_eq!(nested, Cursor::at(4));
+    }
+
+    #[test]
+    fn tapping_an_empty_slot_targets_the_slot() {
+        assert_eq!(cursor_after_symbol("/8", Span::new(0, 0)), Cursor::at(0));
+        assert_eq!(cursor_after_symbol("5/", Span::new(2, 2)), Cursor::at(2));
+        assert_eq!(cursor_after_symbol("()", Span::new(1, 1)), Cursor::at(1));
+    }
+
+    #[test]
+    fn tap_cursor_is_a_valid_insertion_position() {
+        for input in [
+            "15 + 16",
+            "1+23/45",
+            "33/66",
+            "1/(2/3)",
+            "5/6 ++++",
+            "(5/6)/(+)",
+        ] {
+            let positions = insertion_positions(input);
+            let mut offset = 0;
+            for ch in input.chars() {
+                let end = offset + ch.len_utf8();
+                let caret = cursor_after_symbol(input, Span::new(offset, end));
+                assert!(
+                    positions.contains(&caret),
+                    "{input:?}: tap {ch:?} produced {caret:?}, not an insertion position"
+                );
+                offset = end;
+            }
+        }
     }
 }

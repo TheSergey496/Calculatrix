@@ -4,9 +4,13 @@
 //! fractions grow the line instead of being squeezed into it. In editable mode each character
 //! is its own tap target, the numerator/denominator regions are tap targets, and a caret beside
 //! a fraction stretches to the fraction's full height.
+//!
+//! Tapping a symbol places the caret immediately *after* that symbol, in its own logical region
+//! (inside a numerator/denominator when the symbol is inside one). The mapping lives in
+//! `calc-application::cursor_after_symbol`; this component only forwards the tapped span.
 
 use crate::state::SessionState;
-use calc_application::{Notation, TokenClass, edge_after, span_of};
+use calc_application::{Notation, TokenClass, cursor_after_symbol, edge_after, span_of};
 use dioxus::prelude::*;
 
 const fn class_name(class: TokenClass) -> &'static str {
@@ -41,7 +45,8 @@ fn LayoutNode(node: Notation, editable: bool) -> Element {
                         class: "math-atom {css} is-tappable",
                         onclick: move |event| {
                             event.stop_propagation();
-                            session.set_cursor(span.start);
+                            let source = session.buffer.read().text().to_string();
+                            session.set_caret(cursor_after_symbol(&source, span));
                         },
                         "{text}"
                     }
@@ -113,7 +118,8 @@ fn LayoutNode(node: Notation, editable: bool) -> Element {
 }
 
 /// A numerator or denominator region. Tapping its padding / empty space places the caret at the
-/// region's end; tapping a character inside is handled by that character's own tap target.
+/// region's end; tapping a character inside is handled by that character's own tap target,
+/// which places the caret after the character within the region.
 #[component]
 fn FracRegion(class: &'static str, editable: bool, end: usize, node: Notation) -> Element {
     let session = use_context::<SessionState>();

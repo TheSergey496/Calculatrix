@@ -2,6 +2,17 @@
 //!
 //! Boundary: never evaluates, never resolves unit meaning, never knows about the UI.
 //! The grammar is specified in `docs/grammar.md`.
+//!
+//! Two entry points with deliberately different contracts:
+//!
+//! * [`parse`] is the *strict* parser used for evaluation. It rejects incomplete or malformed
+//!   input with a precise [`CalcError`]. Its behaviour is unchanged.
+//! * [`parse_editing`] is the *total* error-tolerant parser used for display and editing. It
+//!   never fails and never drops a token: every intermediate editing state lowers to a
+//!   structured tree built from real operands plus the editing-only nodes [`Expr::Hole`]
+//!   (missing operand), [`Expr::Invalid`] (unattachable source, preserved verbatim) and
+//!   [`Expr::Seq`] (adjacent fragments with no grammatical join). Rendering therefore never
+//!   depends on the input being evaluable.
 #![forbid(unsafe_code)]
 
 use calc_domain::{BinaryOp, CalcError, Expr, Span};
@@ -110,23 +121,9 @@ pub fn lex(input: &str) -> Vec<Token> {
     tokens
 }
 
-/// Parses a complete expression. Trailing content is an error, never silently dropped.
+/// Parses a complete expression for evaluation. Trailing content is an error, never silently
+/// dropped. Incomplete or malformed input is rejected with a precise diagnostic.
 pub fn parse(input: &str) -> Result<Expr, CalcError> {
-    parse_with(input, false)
-}
-
-/// Display-tolerant parse: identical to [`parse`] except that a *missing operand* becomes
-/// [`Expr::Hole`] instead of an error, so the notation tree can render a freshly typed `/` as a
-/// real fraction with an empty denominator while the user is still typing. A missing operand is
-/// tolerated at the end of input and immediately before a closing parenthesis (an empty slot
-/// inside a group being edited). Every other diagnostic (unmatched parens, malformed numbers,
-/// trailing tokens, unknown characters) is unchanged, and evaluation always uses the strict
-/// [`parse`], so the mathematical meaning of complete input is untouched.
-pub fn parse_incomplete(input: &str) -> Result<Expr, CalcError> {
-    parse_with(input, true)
-}
-
-fn parse_with(input: &str, tolerant: bool) -> Result<Expr, CalcError> {
     if input.trim().is_empty() {
         return Err(CalcError::Empty);
     }
@@ -138,7 +135,7 @@ fn parse_with(input: &str, tolerant: bool) -> Result<Expr, CalcError> {
         source: input,
         tokens,
         pos: 0,
-        tolerant,
+        groups: 0,
     };
     let expr = parser.expr(0, 0)?;
     if let Some(token) = parser.peek() {
@@ -155,6 +152,53 @@ fn parse_with(input: &str, tolerant: bool) -> Result<Expr, CalcError> {
     Ok(expr)
 }
 
+/// Total, error-tolerant parse for display and editing. Never fails and never drops input.
+///
+/// Recovery is systematic, not a list of special cases:
+///
+/// * A missing operand (end of input, before `)`, or before an infix operator that has no left
+///   operand yet) becomes a zero-width [`Expr::Hole`] — an editable empty slot.
+/// * A token that cannot start an operand and cannot be attached (invalid number, unknown
+///   character, a stray top-level `)`, an over-deep tail) is consumed into [`Expr::Invalid`],
+///   preserving its source verbatim.
+/// * Two operands with no operator between them (`2 3`, `2(3)`) are joined with [`Expr::Seq`],
+///   keeping both fragments and the gap between them.
+/// * An unclosed `(` keeps its parenthesis visible through the widened-span mechanism; a group
+///   whose only content is a hole is wrapped in a [`Expr::Seq`] so `()` and `(+)` render their
+///   parentheses with an editable slot inside.
+///
+/// The root always spans the whole source, so leading/trailing whitespace is preserved too.
+/// Complete, valid input parses identically to [`parse`] (modulo the full-source root span).
+#[must_use]
+pub fn parse_editing(input: &str) -> Expr {
+    let full = Span::new(0, input.len());
+    let tokens = lex(input);
+    if tokens.is_empty() {
+        // Empty or whitespace-only: an editable slot at the end, wrapped so any whitespace
+        // is preserved verbatim in the surrounding gap rather than dropped.
+        let end = input.len();
+        return widen(
+            Expr::Hole {
+                span: Span::new(end, end),
+            },
+            full,
+        );
+    }
+    let mut parser = Parser {
+        source: input,
+        tokens,
+        pos: 0,
+        groups: 0,
+    };
+    let mut expr = parser.edit_expr(0, 0);
+    // Recovery is total by construction; fold any residue rather than ever dropping it.
+    while let Some(token) = parser.peek() {
+        parser.pos += 1;
+        expr = juxtapose(expr, Expr::Invalid { span: token.span });
+    }
+    widen(expr, full)
+}
+
 fn offset(chars: &[(usize, char)], index: usize, len: usize) -> usize {
     chars.get(index).map_or(len, |&(byte, _)| byte)
 }
@@ -169,11 +213,50 @@ const fn infix(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
     }
 }
 
+/// Join two adjacent fragments that have no grammatical connection, flattening nested `Seq`s
+/// so the items stay a flat, source-ordered run.
+fn juxtapose(lhs: Expr, rhs: Expr) -> Expr {
+    let span = Span::new(lhs.span().start, rhs.span().end);
+    match (lhs, rhs) {
+        (Expr::Seq { mut items, .. }, Expr::Seq { items: more, .. }) => {
+            items.extend(more);
+            Expr::Seq { items, span }
+        }
+        (Expr::Seq { mut items, .. }, rhs) => {
+            items.push(rhs);
+            Expr::Seq { items, span }
+        }
+        (lhs, Expr::Seq { mut items, .. }) => {
+            items.insert(0, lhs);
+            Expr::Seq { items, span }
+        }
+        (lhs, rhs) => Expr::Seq {
+            items: vec![lhs, rhs],
+            span,
+        },
+    }
+}
+
+/// Widen a node's rendered range. A bare hole cannot carry grouping parentheses in its own
+/// (point) span, so it is wrapped in a `Seq` whose gaps render the parentheses while the hole
+/// keeps its insertion point.
+fn widen(expr: Expr, span: Span) -> Expr {
+    match expr {
+        Expr::Hole { .. } => Expr::Seq {
+            items: vec![expr],
+            span,
+        },
+        other => other.widened(span),
+    }
+}
+
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     pos: usize,
-    tolerant: bool,
+    /// Number of grouping parentheses currently open; lets recovery tell a `)` that closes an
+    /// enclosing group from a stray top-level `)`.
+    groups: u8,
 }
 
 impl Parser<'_> {
@@ -181,17 +264,12 @@ impl Parser<'_> {
         self.tokens.get(self.pos).copied()
     }
 
+    /// Strict Pratt parser (evaluation). Unchanged behaviour: every malformed state is an error.
     fn expr(&mut self, min_bp: u8, depth: u8) -> Result<Expr, CalcError> {
         if depth > MAX_DEPTH {
             return Err(CalcError::NestingTooDeep);
         }
         let Some(token) = self.peek() else {
-            if self.tolerant {
-                let end = self.source.len();
-                return Ok(Expr::Hole {
-                    span: Span::new(end, end),
-                });
-            }
             return Err(CalcError::UnexpectedEnd);
         };
         let at = token.span.start;
@@ -227,33 +305,12 @@ impl Parser<'_> {
                     _ => return Err(CalcError::UnmatchedParen { at }),
                 };
                 self.pos += 1;
-                // The tree shape is unchanged; only the rendered range grows so that the
-                // parentheses the user typed are preserved on screen.
                 inner.widened(Span::new(at, close.end))
             }
-            TokenKind::CloseParen => {
-                if self.tolerant {
-                    // Display tolerance: a missing operand right before `)` (e.g. an empty
-                    // denominator being edited, or a fresh nested fraction `(/)`) becomes an
-                    // empty slot. The `)` is left unconsumed for the enclosing group; a stray
-                    // `)` at top level is still rejected by the trailing-token check above.
-                    Expr::Hole {
-                        span: Span::new(at, at),
-                    }
-                } else {
-                    return Err(CalcError::UnmatchedParen { at });
-                }
-            }
-            // Display tolerance: a division with no left operand yet ("/8") gets an empty
-            // numerator slot. The slash is left for the infix loop to consume.
-            TokenKind::Slash if self.tolerant => Expr::Hole {
-                span: Span::new(at, at),
-            },
+            TokenKind::CloseParen => return Err(CalcError::UnmatchedParen { at }),
             _ => return Err(CalcError::ExpectedNumber { at }),
         };
 
-        // Left-associative infix loop. Depth is not incremented here: a flat chain of two
-        // hundred additions is not "deeply nested".
         while let Some(token) = self.peek() {
             let Some((op, l_bp, r_bp)) = infix(token.kind) else {
                 break;
@@ -275,11 +332,130 @@ impl Parser<'_> {
 
         Ok(lhs)
     }
+
+    /// Total editing Pratt parser. Every branch either consumes a token or returns a hole that
+    /// the enclosing infix loop / group will consume, so it always terminates and never errors.
+    fn edit_expr(&mut self, min_bp: u8, depth: u8) -> Expr {
+        if depth > MAX_DEPTH {
+            return self.invalid_rest();
+        }
+        let mut lhs = self.edit_prefix(depth);
+
+        while let Some(token) = self.peek() {
+            if let Some((op, l_bp, r_bp)) = infix(token.kind) {
+                if l_bp < min_bp {
+                    break;
+                }
+                self.pos += 1;
+                let rhs = self.edit_expr(r_bp, depth);
+                let span = Span::new(lhs.span().start, rhs.span().end);
+                lhs = Expr::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    span,
+                    op_span: token.span,
+                };
+                continue;
+            }
+            match token.kind {
+                // A `)` that closes an enclosing group is left for that group to consume.
+                TokenKind::CloseParen if self.groups > 0 => break,
+                // A stray top-level `)` is preserved verbatim and editing continues.
+                TokenKind::CloseParen => {
+                    self.pos += 1;
+                    lhs = juxtapose(lhs, Expr::Invalid { span: token.span });
+                }
+                // Juxtaposed operand with no operator between (`2 3`, `2(3)`, `2 abc`).
+                // Parse just the next prefix and keep looping so flat junk chains stay
+                // iterative (no stack growth), mirroring the infix loop.
+                _ => {
+                    let rhs = self.edit_prefix(depth);
+                    lhs = juxtapose(lhs, rhs);
+                }
+            }
+        }
+
+        lhs
+    }
+
+    /// Operand position for the editing parser. Missing operands become holes; unattachable
+    /// tokens become `Invalid`; everything else parses normally.
+    fn edit_prefix(&mut self, depth: u8) -> Expr {
+        let Some(token) = self.peek() else {
+            let end = self.source.len();
+            return Expr::Hole {
+                span: Span::new(end, end),
+            };
+        };
+        let at = token.span.start;
+        match token.kind {
+            TokenKind::Number => {
+                self.pos += 1;
+                let text = &self.source[token.span.start..token.span.end];
+                match text.parse::<f64>() {
+                    Ok(value) => Expr::Number {
+                        value,
+                        span: token.span,
+                    },
+                    Err(_) => Expr::Invalid { span: token.span },
+                }
+            }
+            TokenKind::Minus => {
+                self.pos += 1;
+                let operand = self.edit_expr(NEG_BP, depth + 1);
+                let span = Span::new(at, operand.span().end);
+                Expr::Neg {
+                    operand: Box::new(operand),
+                    span,
+                }
+            }
+            TokenKind::OpenParen => {
+                self.pos += 1;
+                self.groups += 1;
+                let inner = self.edit_expr(0, depth + 1);
+                self.groups -= 1;
+                let end = match self.peek() {
+                    Some(next) if next.kind == TokenKind::CloseParen => {
+                        self.pos += 1;
+                        next.span.end
+                    }
+                    // Unclosed group: the `(` stays visible via the widened span.
+                    _ => inner.span().end,
+                };
+                widen(inner, Span::new(at, end))
+            }
+            // Missing operand right before a group's `)`: an empty slot, `)` left for the group.
+            TokenKind::CloseParen if self.groups > 0 => Expr::Hole {
+                span: Span::new(at, at),
+            },
+            // Stray top-level `)`: preserved verbatim.
+            TokenKind::InvalidNumber | TokenKind::Unknown | TokenKind::CloseParen => {
+                self.pos += 1;
+                Expr::Invalid { span: token.span }
+            }
+            // Missing left operand: leave the operator for the infix loop to consume.
+            TokenKind::Plus | TokenKind::Star | TokenKind::Slash => Expr::Hole {
+                span: Span::new(at, at),
+            },
+        }
+    }
+
+    /// Consume all remaining tokens as one preserved `Invalid` run. Used when nesting exceeds
+    /// the depth guard so display stays total without recursing further.
+    fn invalid_rest(&mut self) -> Expr {
+        let start = self.peek().map_or(self.source.len(), |t| t.span.start);
+        let end = self.tokens.last().map_or(start, |t| t.span.end);
+        self.pos = self.tokens.len();
+        Expr::Invalid {
+            span: Span::new(start, end),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TokenKind, lex, parse, parse_incomplete};
+    use super::{TokenKind, lex, parse, parse_editing};
     use calc_domain::{BinaryOp, CalcError, Expr};
 
     /// Number of binary nodes on the left spine. Iterative, so the check itself cannot
@@ -291,6 +467,57 @@ mod tests {
             expr = lhs.as_ref();
         }
         count
+    }
+
+    /// Reconstruct the source purely from the tree's spans and the gaps between children —
+    /// exactly the ranges the renderer slices. Equality with the original proves that no
+    /// character is dropped, duplicated or reordered, and (because Rust slicing panics on a
+    /// reversed range) that every child span is ordered and non-overlapping.
+    fn reconstruct(expr: &Expr, source: &str, out: &mut String) {
+        let span = expr.span();
+        match expr {
+            Expr::Number { .. } | Expr::Invalid { .. } => {
+                out.push_str(&source[span.start..span.end]);
+            }
+            Expr::Hole { .. } => {}
+            Expr::Neg { operand, .. } => {
+                let inner = operand.span();
+                out.push_str(&source[span.start..inner.start]);
+                reconstruct(operand, source, out);
+                out.push_str(&source[inner.end..span.end]);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                let left = lhs.span();
+                let right = rhs.span();
+                out.push_str(&source[span.start..left.start]);
+                reconstruct(lhs, source, out);
+                out.push_str(&source[left.end..right.start]);
+                reconstruct(rhs, source, out);
+                out.push_str(&source[right.end..span.end]);
+            }
+            Expr::Seq { items, .. } => {
+                let mut cursor = span.start;
+                for item in items {
+                    let s = item.span();
+                    out.push_str(&source[cursor..s.start]);
+                    reconstruct(item, source, out);
+                    cursor = s.end;
+                }
+                out.push_str(&source[cursor..span.end]);
+            }
+        }
+    }
+
+    fn assert_lossless(input: &str) {
+        let expr = parse_editing(input);
+        assert_eq!(
+            expr.span(),
+            super::Span::new(0, input.len()),
+            "{input:?} root span"
+        );
+        let mut out = String::new();
+        reconstruct(&expr, input, &mut out);
+        assert_eq!(out, input, "{input:?} must round-trip through the tree");
     }
 
     #[test]
@@ -403,11 +630,8 @@ mod tests {
         assert_eq!(parse("2..3"), Err(CalcError::InvalidNumber { at: 0 }));
     }
 
-    /// Regression: unary plus is not in the grammar, so two operators in a row are a syntax
-    /// error. An earlier version of the flat-chain test accidentally built "1+++…+1" and
-    /// asserted it parsed; the parser was correct to reject it.
     #[test]
-    fn consecutive_operators_are_rejected() {
+    fn consecutive_operators_are_rejected_by_the_strict_parser() {
         assert_eq!(parse("1++1"), Err(CalcError::ExpectedNumber { at: 2 }));
         assert_eq!(parse("1+/1"), Err(CalcError::ExpectedNumber { at: 2 }));
         assert!(
@@ -430,9 +654,136 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_parse_fills_a_missing_denominator_with_a_hole() {
-        let expr = parse_incomplete("12+34/").unwrap();
-        let Expr::Binary { op, rhs, .. } = expr else {
+    fn editing_parse_matches_strict_parse_on_complete_input() {
+        for input in [
+            "2+3*4",
+            "(2+3)/4",
+            "125/8",
+            "1/2/3",
+            "-2+3",
+            "2*-3",
+            "(6+7)/(9*8)",
+            "6/(9/(1/2))",
+            "1.25e-10",
+            "10-3-2",
+        ] {
+            assert_eq!(parse_editing(input), parse(input).unwrap(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn editing_parse_is_total_and_lossless_for_every_intermediate_state() {
+        for input in [
+            "",
+            "   ",
+            "+",
+            "5+",
+            "+5",
+            "5/",
+            "/5",
+            "5/6 ++++",
+            "5 * /",
+            "(5+6",
+            "()",
+            "5/(6+",
+            "(5/6)/(+)",
+            "2 3",
+            "2(3)",
+            "2..3",
+            "abc",
+            "2+3)",
+            ")",
+            "(",
+            "(-)",
+            "(/)",
+            "5//6",
+            "6/(9/(/))",
+            "1++2++3",
+            "5?3",
+            "  12 + 34/  ",
+            "(((",
+            ")))",
+            "1/0",
+            "-(2+3",
+            "3..14/2",
+            "1e",
+            "2e+3-4",
+        ] {
+            assert_lossless(input);
+        }
+    }
+
+    #[test]
+    fn editing_parse_keeps_the_fraction_in_a_malformed_tail() {
+        fn walk(e: &Expr, found: &mut bool) {
+            match e {
+                Expr::Binary { op, lhs, rhs, .. } => {
+                    if *op == BinaryOp::Div {
+                        *found = true;
+                    }
+                    walk(lhs, found);
+                    walk(rhs, found);
+                }
+                Expr::Neg { operand, .. } => walk(operand, found),
+                Expr::Seq { items, .. } => {
+                    for item in items {
+                        walk(item, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // `5/6 ++++`: the fraction survives; the trailing operators become holes in a chain.
+        let expr = parse_editing("5/6 ++++");
+        let mut found_div = false;
+        walk(&expr, &mut found_div);
+        assert!(found_div, "the 5/6 fraction must remain a division node");
+    }
+
+    #[test]
+    fn empty_group_keeps_its_parentheses_with_an_editable_slot() {
+        let expr = parse_editing("()");
+        let Expr::Seq { items, span } = expr else {
+            panic!("() must be a Seq wrapping a hole, got {expr:?}");
+        };
+        assert_eq!(span, super::Span::new(0, 2));
+        assert!(matches!(items.as_slice(), [Expr::Hole { .. }]));
+    }
+
+    #[test]
+    fn stray_close_paren_and_invalid_number_are_preserved_as_invalid() {
+        assert!(matches!(parse_editing(")"), Expr::Invalid { .. }));
+        assert!(matches!(parse_editing("2..3"), Expr::Invalid { .. }));
+        // `2+3)`: the addition stays the root; the stray `)` is recovered while parsing the
+        // right operand, so it is preserved as an `Invalid` juxtaposed with `3` in a `Seq`
+        // there — never dropped, and the `2+3` structure is kept.
+        let expr = parse_editing("2+3)");
+        let Expr::Binary { op, rhs, .. } = &expr else {
+            panic!("2+3) must keep the addition at the root, got {expr:?}");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        let Expr::Seq { items, .. } = rhs.as_ref() else {
+            panic!("the right operand must juxtapose 3 and the stray ), got {rhs:?}");
+        };
+        let [number, invalid] = items.as_slice() else {
+            panic!("expected [3, Invalid())], got {items:?}");
+        };
+        assert!(matches!(number, Expr::Number { .. }));
+        let Expr::Invalid { span } = invalid else {
+            panic!("the stray ) must be preserved as Invalid, got {invalid:?}");
+        };
+        assert_eq!(*span, super::Span::new(3, 4));
+    }
+
+    #[test]
+    fn juxtaposed_operands_become_a_seq() {
+        assert!(matches!(parse_editing("2 3"), Expr::Seq { .. }));
+        assert!(matches!(parse_editing("2(3)"), Expr::Seq { .. }));
+    }
+
+    #[test]
+    fn missing_denominator_is_a_hole() {
+        let Expr::Binary { op, rhs, .. } = parse_editing("12+34/") else {
             panic!("expected addition at the root");
         };
         assert_eq!(op, BinaryOp::Add);
@@ -444,63 +795,10 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_parse_keeps_strict_diagnostics() {
-        assert_eq!(
-            parse_incomplete("(2+3"),
-            Err(CalcError::UnmatchedParen { at: 0 })
-        );
-        assert_eq!(
-            parse_incomplete("2..3"),
-            Err(CalcError::InvalidNumber { at: 0 })
-        );
-        assert_eq!(
-            parse_incomplete("abc"),
-            Err(CalcError::UnexpectedCharacter { at: 0 })
-        );
-        // Complete input parses identically to the strict parser.
-        assert_eq!(parse_incomplete("2+3*4").unwrap(), parse("2+3*4").unwrap());
-    }
-
-    #[test]
-    fn incomplete_parse_fills_a_missing_operand_before_a_close_paren() {
-        // (2+) renders as 2 + an empty slot, not an error.
-        let expr = parse_incomplete("(2+)").unwrap();
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::Add,
-                ..
-            }
-        ));
-        // A fresh nested fraction inside parentheses: (/) is an empty fraction.
-        let expr = parse_incomplete("(/)").unwrap();
-        assert!(matches!(
-            expr,
-            Expr::Binary {
-                op: BinaryOp::Div,
-                ..
-            }
-        ));
-        // Multi-level nesting inside groups parses with nested holes.
-        assert!(parse_incomplete("6/(9/(/))").is_ok());
-        assert!(parse_incomplete("(6+7)/(9*8)").is_ok());
-    }
-
-    #[test]
-    fn stray_close_paren_is_still_rejected_when_tolerant() {
-        assert_eq!(
-            parse_incomplete(")"),
-            Err(CalcError::UnmatchedParen { at: 0 })
-        );
-        assert_eq!(
-            parse_incomplete("2+3)"),
-            Err(CalcError::UnmatchedParen { at: 3 })
-        );
-        assert_eq!(
-            parse_incomplete("(2+3"),
-            Err(CalcError::UnmatchedParen { at: 0 })
-        );
-        // The strict parser is unchanged: a missing operand before ')' is still an error.
-        assert_eq!(parse("(2+)"), Err(CalcError::UnmatchedParen { at: 3 }));
+    fn deep_nesting_stays_total_in_editing_mode() {
+        let deep = format!("{}5{}", "(".repeat(200), ")".repeat(200));
+        assert_lossless(&deep);
+        let flat_junk = "1 ".repeat(500);
+        assert_lossless(flat_junk.trim_end());
     }
 }

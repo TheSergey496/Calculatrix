@@ -1,8 +1,8 @@
 //! End-to-end tests through the application layer only, exactly as the UI uses it.
 
 use calc_application::{
-    HistoryEntry, InputBuffer, Notation, Outcome, Precision, editable_notation, evaluate, notation,
-    recall, recall_result, submit,
+    Cursor, HistoryEntry, InputBuffer, Notation, Outcome, Precision, Span, cursor_after_symbol,
+    editable_notation, evaluate, notation, recall, recall_result, submit,
 };
 
 const LIMIT: usize = 200;
@@ -294,4 +294,67 @@ fn edited_fraction_text_round_trips() {
         rendered(&notation(other.text()))
     );
     assert_value(&text, 13.0 / 72.0);
+}
+
+#[test]
+fn malformed_input_keeps_structured_rendering() {
+    // The fraction must survive a malformed tail; no collapse to a plain string.
+    assert_eq!(rendered(&notation("5/6 ++++")), "(5)/(6) ++++");
+    assert_eq!(rendered(&notation("5/(6+")), "(5)/((6+)");
+    assert_eq!(rendered(&notation("(5/6)/(+)")), "((5)/(6))/(+)");
+    assert_eq!(rendered(&notation("(5+6")), "(5+6");
+    assert_eq!(rendered(&notation("()")), "()");
+    assert_eq!(rendered(&notation("5/")), "(5)/()");
+    assert_eq!(rendered(&notation("/5")), "()/(5)");
+    // Every operator character is still present in the rendered output.
+    assert_eq!(rendered(&notation("5/6 ++++")).matches('+').count(), 4);
+}
+
+#[test]
+fn incomplete_expression_remains_editable_and_evaluates_when_completed() {
+    let mut buffer = InputBuffer::new();
+    buffer.replace("(5+6)/(7*8)");
+    assert_value(buffer.text(), 11.0 / 56.0);
+    // Delete part of the numerator; it stays a fraction with an incomplete numerator.
+    buffer.replace("(5+)/(7*8)");
+    assert_eq!(rendered(&notation(buffer.text())), "(5+)/(7*8)");
+    assert!(evaluate(buffer.text(), P).is_err());
+    // Complete it again without losing the structure.
+    buffer.replace("(5+6)/(7*8)");
+    assert_eq!(rendered(&notation(buffer.text())), "(5+6)/(7*8)");
+    assert_value(buffer.text(), 11.0 / 56.0);
+}
+
+#[test]
+fn tapping_a_symbol_places_the_cursor_after_it() {
+    // Acceptance table for `15 + 16`.
+    assert_eq!(
+        cursor_after_symbol("15 + 16", Span::new(0, 1)),
+        Cursor::at(1)
+    );
+    assert_eq!(
+        cursor_after_symbol("15 + 16", Span::new(1, 2)),
+        Cursor::at(2)
+    );
+    assert_eq!(
+        cursor_after_symbol("15 + 16", Span::new(3, 4)),
+        Cursor::at(4)
+    );
+    assert_eq!(
+        cursor_after_symbol("15 + 16", Span::new(5, 6)),
+        Cursor::at(6)
+    );
+    assert_eq!(
+        cursor_after_symbol("15 + 16", Span::new(6, 7)),
+        Cursor::at(7)
+    );
+    // Inside a fraction the caret stays in the tapped region, after the symbol.
+    assert_eq!(
+        cursor_after_symbol("1+23/45", Span::new(3, 4)),
+        Cursor::at(4)
+    );
+    assert_eq!(
+        cursor_after_symbol("1+23/45", Span::new(6, 7)),
+        Cursor::at(7)
+    );
 }

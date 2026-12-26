@@ -73,6 +73,11 @@ pub enum BinaryOp {
 /// it. Display code slices the original text with these spans, so rendering never has to
 /// re-print numbers or guess where an operand ends. `op_span` stays separate so diagnostics
 /// can point at the operator itself.
+///
+/// `Hole`, `Invalid` and `Seq` are *editing-only* nodes: they are produced exclusively by the
+/// total, error-tolerant [`calc_parser::parse_editing`] so that every intermediate editing
+/// state has a structured representation. The strict parser never produces them and the
+/// evaluator rejects them, so rendering is fully independent of evaluability.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Number {
@@ -90,11 +95,28 @@ pub enum Expr {
         span: Span,
         op_span: Span,
     },
-    /// A missing operand, produced only by the display-tolerant parser (`parse_incomplete`).
-    /// It carries an empty span at the point where the operand would begin, so the notation
-    /// tree can render an empty insertion slot (e.g. the denominator of a freshly typed `/`).
-    /// The strict parser never produces it and the evaluator rejects it.
+    /// A missing operand: an empty insertion slot at a single point (`span.start == span.end`
+    /// in its raw form). Produced only by `parse_editing`, e.g. the denominator of a freshly
+    /// typed `/`, the right side of a trailing `+`, or an empty numerator. When grouping
+    /// parentheses wrap a bare hole the parser wraps it in a [`Expr::Seq`] so the parentheses
+    /// stay visible; the hole itself keeps its point span. The evaluator rejects it.
     Hole {
+        span: Span,
+    },
+    /// A run of source that the grammar cannot attach: an invalid number (`2..3`), an unknown
+    /// character, a stray closing parenthesis at the top level, or an over-deep tail. The
+    /// original text is preserved verbatim in `span`, rendered with the invalid-token style
+    /// and editable character by character. Never silently dropped; the evaluator rejects it.
+    Invalid {
+        span: Span,
+    },
+    /// Adjacent fragments with no grammatical connection (juxtaposition such as `2 3` or
+    /// `2(3)`, or a group whose only content is a hole). Items are in source order and do not
+    /// overlap; the gaps between them — operators, parentheses, whitespace — are preserved
+    /// verbatim by the renderer. The evaluator rejects it. This is the general recovery node:
+    /// future notation that cannot yet be bound still lands here without losing input.
+    Seq {
+        items: Vec<Expr>,
         span: Span,
     },
 }
@@ -106,7 +128,9 @@ impl Expr {
             Self::Number { span, .. }
             | Self::Neg { span, .. }
             | Self::Binary { span, .. }
-            | Self::Hole { span } => *span,
+            | Self::Hole { span }
+            | Self::Invalid { span }
+            | Self::Seq { span, .. } => *span,
         }
     }
 
@@ -129,6 +153,8 @@ impl Expr {
                 op_span,
             },
             Self::Hole { .. } => Self::Hole { span },
+            Self::Invalid { .. } => Self::Invalid { span },
+            Self::Seq { items, .. } => Self::Seq { items, span },
         }
     }
 }
