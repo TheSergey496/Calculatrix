@@ -6,10 +6,10 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn CalculatorWorkspace() -> Element {
-    let session = use_context::<SessionState>();
+    let mut session = use_context::<SessionState>();
     let theme = use_context::<ThemeState>();
 
-    let history_empty = session.history.read().is_empty();
+    let history_empty = session.history().is_empty();
     let theme_label = (theme.mode)().label();
 
     rsx! {

@@ -2,14 +2,14 @@
 
 use calc_application::{
     Cursor, HistoryEntry, InputBuffer, Notation, Outcome, Precision, Span, cursor_after_symbol,
-    editable_notation, evaluate, notation, recall, recall_result, submit,
+    editable_notation, evaluate_value, notation, recall, recall_result, submit,
 };
 
 const LIMIT: usize = 200;
 const P: Precision = Precision::DEFAULT;
 
-/// `evaluate` rounds to `P` (10 decimal places by default). A non-terminating exact value can
-/// therefore differ from the rounded result by up to half a unit in the last place (5e-11).
+/// `evaluate_value` rounds to `P` (10 decimal places by default). A non-terminating exact value
+/// can therefore differ from the rounded result by up to half a unit in the last place (5e-11).
 /// This tolerance absorbs that rounding plus float slack, while staying far below any real
 /// arithmetic/precedence mistake. Exact/terminating values still compare within `f64::EPSILON`.
 const ROUNDING_TOL: f64 = 1e-9;
@@ -34,6 +34,11 @@ fn flatten(node: &Notation, out: &mut String) {
             flatten(denominator, out);
             out.push(')');
         }
+        Notation::Structured { slots, .. } => {
+            for slot in slots {
+                flatten(slot, out);
+            }
+        }
     }
 }
 
@@ -43,10 +48,10 @@ fn rendered(node: &Notation) -> String {
     out
 }
 
-/// Compare the rounded `evaluate` result against an exact value, allowing for the default
+/// Compare the rounded `evaluate_value` result against an exact value, allowing for the default
 /// precision's rounding (see `ROUNDING_TOL`).
 fn assert_value(input: &str, exact: f64) {
-    let actual = evaluate(input, P).unwrap();
+    let actual = evaluate_value(input, P).unwrap();
     assert!(
         (actual - exact).abs() < ROUNDING_TOL,
         "{input:?}: got {actual}, exact {exact}"
@@ -55,12 +60,12 @@ fn assert_value(input: &str, exact: f64) {
 
 #[test]
 fn arithmetic_precedence_parentheses_and_unary_minus() {
-    assert!((evaluate("2+3*4", P).unwrap() - 14.0).abs() < f64::EPSILON);
-    assert!((evaluate("(2+3)*4", P).unwrap() - 20.0).abs() < f64::EPSILON);
-    assert!((evaluate("2*(3+4*(5-1))", P).unwrap() - 38.0).abs() < f64::EPSILON);
-    assert!((evaluate("-7", P).unwrap() + 7.0).abs() < f64::EPSILON);
-    assert!((evaluate("2*-3", P).unwrap() + 6.0).abs() < f64::EPSILON);
-    assert!((evaluate(".5*4", P).unwrap() - 2.0).abs() < f64::EPSILON);
+    assert!((evaluate_value("2+3*4", P).unwrap() - 14.0).abs() < f64::EPSILON);
+    assert!((evaluate_value("(2+3)*4", P).unwrap() - 20.0).abs() < f64::EPSILON);
+    assert!((evaluate_value("2*(3+4*(5-1))", P).unwrap() - 38.0).abs() < f64::EPSILON);
+    assert!((evaluate_value("-7", P).unwrap() + 7.0).abs() < f64::EPSILON);
+    assert!((evaluate_value("2*-3", P).unwrap() + 6.0).abs() < f64::EPSILON);
+    assert!((evaluate_value(".5*4", P).unwrap() - 2.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -68,10 +73,13 @@ fn invalid_expressions_and_division_by_zero_are_errors() {
     for input in [
         "", "2+", "(1+2", "1+2)", "2+*3", "abc", "2..3", "2 3", "1/0", "5/(3-3)",
     ] {
-        assert!(evaluate(input, P).is_err(), "{input:?} should be rejected");
+        assert!(
+            evaluate_value(input, P).is_err(),
+            "{input:?} should be rejected"
+        );
     }
     assert!(
-        evaluate("1/0", P)
+        evaluate_value("1/0", P)
             .unwrap_err()
             .to_string()
             .contains("Division by zero")
@@ -81,9 +89,9 @@ fn invalid_expressions_and_division_by_zero_are_errors() {
 #[test]
 fn every_result_is_rounded_to_the_configured_precision() {
     let two = Precision::new(2);
-    assert!((evaluate("1/3", two).unwrap() - 0.33).abs() < 1e-12);
-    assert!((evaluate("2/3", two).unwrap() - 0.67).abs() < 1e-12);
-    assert!((evaluate("1/3", Precision::new(0)).unwrap() - 0.0).abs() < f64::EPSILON);
+    assert!((evaluate_value("1/3", two).unwrap() - 0.33).abs() < 1e-12);
+    assert!((evaluate_value("2/3", two).unwrap() - 0.67).abs() < 1e-12);
+    assert!((evaluate_value("1/3", Precision::new(0)).unwrap() - 0.0).abs() < f64::EPSILON);
 
     let mut buffer = InputBuffer::new();
     let mut history = Vec::new();
@@ -102,7 +110,7 @@ fn copying_an_answer_copies_its_visible_form() {
     buffer.insert("125*8");
     submit(&mut buffer, &mut history, LIMIT, P);
     buffer.clear();
-    recall_result(&history, 0, &mut buffer);
+    recall_result(&mut buffer, &history, 0);
     assert_eq!(buffer.text(), history[0].outcome.text());
     assert_eq!(buffer.text(), "1000");
     buffer.insert("+250");
@@ -114,7 +122,7 @@ fn copying_an_answer_copies_its_visible_form() {
     submit(&mut buffer, &mut history, LIMIT, P);
     let shown = history.last().unwrap().outcome.text().to_string();
     buffer.clear();
-    recall_result(&history, history.len() - 1, &mut buffer);
+    recall_result(&mut buffer, &history, history.len() - 1);
     assert_eq!(buffer.text(), shown);
     assert_eq!(shown, "0.3333333333");
 }
@@ -126,7 +134,7 @@ fn clicking_an_expression_still_loads_the_expression() {
     buffer.insert("125*8");
     submit(&mut buffer, &mut history, LIMIT, P);
     buffer.clear();
-    recall(&history, 0, &mut buffer);
+    recall(&mut buffer, &history, 0);
     assert_eq!(buffer.text(), "125*8");
 }
 
@@ -171,7 +179,7 @@ fn error_entries_have_no_copyable_answer() {
     }];
     let mut buffer = InputBuffer::new();
     buffer.insert("9");
-    recall_result(&history, 0, &mut buffer);
+    recall_result(&mut buffer, &history, 0);
     assert_eq!(buffer.text(), "9");
 }
 
@@ -186,7 +194,7 @@ fn fractions_render_vertically_for_short_and_long_operands() {
     );
     assert_eq!(rendered(&notation("1/2/3")), "((1)/(2))/(3)");
     // Expected value is already rounded to the default precision; 1e-8 covers it.
-    assert!((evaluate("(123456+7)/(89*10)", P).unwrap() - 138.722_471_910_1).abs() < 1e-8);
+    assert!((evaluate_value("(123456+7)/(89*10)", P).unwrap() - 138.722_471_910_1).abs() < 1e-8);
 }
 
 #[test]
@@ -267,9 +275,9 @@ fn nested_fractions_evaluate_and_keep_their_structure() {
 
 #[test]
 fn nested_division_by_zero_is_still_an_error() {
-    assert!(evaluate("6/(9*0)", P).is_err());
-    assert!(evaluate("(6+7)/0", P).is_err());
-    assert!(evaluate("6/(9/(1/0))", P).is_err());
+    assert!(evaluate_value("6/(9*0)", P).is_err());
+    assert!(evaluate_value("(6+7)/0", P).is_err());
+    assert!(evaluate_value("6/(9/(1/0))", P).is_err());
 }
 
 #[test]
@@ -318,7 +326,7 @@ fn incomplete_expression_remains_editable_and_evaluates_when_completed() {
     // Delete part of the numerator; it stays a fraction with an incomplete numerator.
     buffer.replace("(5+)/(7*8)");
     assert_eq!(rendered(&notation(buffer.text())), "(5+)/(7*8)");
-    assert!(evaluate(buffer.text(), P).is_err());
+    assert!(evaluate_value(buffer.text(), P).is_err());
     // Complete it again without losing the structure.
     buffer.replace("(5+6)/(7*8)");
     assert_eq!(rendered(&notation(buffer.text())), "(5+6)/(7*8)");

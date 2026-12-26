@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn CursorBar() -> Element {
-    let session = use_context::<SessionState>();
+    let mut session = use_context::<SessionState>();
     let at_start = session.at_start();
     let at_end = session.at_end();
 
