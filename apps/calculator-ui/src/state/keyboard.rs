@@ -1,9 +1,13 @@
-//! Active mode, the live drag, and the continuation animation for the panel that lands.
+//! Keyboard navigation state: active mode, live drag, settle animation, post-swipe click
+//! suppression, and the grouped-key long-press overlay. Pure signal state; gesture maths lives
+//! in `gesture_handler`, overlay geometry in `overlay`.
 
+use crate::components::key_button::GroupSpec;
 use crate::components::virtual_keyboard::gesture_handler::{
     KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, detect_swipe, direction_of, lock_axis,
-    mode_for_swipe, resolve_swipe,
+    resolve_swipe,
 };
+use crate::components::virtual_keyboard::overlay::{Bounds, MOVE_SLOP, OverlayLayout};
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,36 +23,62 @@ pub struct DragState {
 impl DragState {
     #[must_use]
     pub fn direction(self) -> Option<SwipeDirection> {
-        self.axis
-            .and_then(|axis| direction_of(axis, self.dx, self.dy))
+        self.axis.and_then(|axis| direction_of(axis, self.dx, self.dy))
     }
 }
 
-/// The delta at the moment of commitment, so the landing panel starts its animation exactly
-/// where the dragged-in panel was, with no visual jump.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Settle {
+pub struct SettleState {
     pub direction: SwipeDirection,
     pub offset: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveOverlay {
+    pub spec: &'static GroupSpec,
+    pub layout: OverlayLayout,
+    pub selected: Option<usize>,
+    pub pointer_id: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold {
+    pub spec: &'static GroupSpec,
+    pub pointer_id: i32,
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    pub moved: bool,
 }
 
 #[derive(Clone, Copy)]
 pub struct KeyboardState {
     pub mode: Signal<KeyboardMode>,
     pub drag: Signal<Option<DragState>>,
-    pub settle: Signal<Option<Settle>>,
+    pub settle: Signal<Option<SettleState>>,
     pub suppress_click: Signal<bool>,
+    pub overlay: Signal<Option<ActiveOverlay>>,
+    pub hold: Signal<Option<Hold>>,
+    pub surface: Signal<Option<Bounds>>,
 }
 
 impl KeyboardState {
-    #[allow(dead_code)]
-    pub fn set_mode(mut self, mode: KeyboardMode) {
-        self.settle.set(None);
-        self.mode.set(mode);
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mode: use_signal(|| KeyboardMode::Basic),
+            drag: use_signal(|| None),
+            settle: use_signal(|| None),
+            suppress_click: use_signal(|| false),
+            overlay: use_signal(|| None),
+            hold: use_signal(|| None),
+            surface: use_signal(|| None),
+        }
     }
 
-    pub fn begin(mut self, pointer_id: i32, x: f64, y: f64) {
-        self.suppress_click.set(false);
+    pub fn begin(&mut self, pointer_id: i32, x: f64, y: f64) {
+        if (self.overlay)().is_some() {
+            return;
+        }
         self.settle.set(None);
         self.drag.set(Some(DragState {
             pointer_id,
@@ -60,82 +90,69 @@ impl KeyboardState {
         }));
     }
 
-    pub fn update(mut self, pointer_id: i32, x: f64, y: f64) {
-        let Some(mut drag) = (self.drag)() else {
+    pub fn update(&mut self, pointer_id: i32, x: f64, y: f64) {
+        if (self.overlay)().is_some() {
             return;
-        };
+        }
+        // A pending hold that travels beyond jitter is a swipe, not a long-press.
+        if let Some(hold) = (self.hold)() {
+            if hold.pointer_id == pointer_id {
+                let surface = (self.surface)().unwrap_or(Bounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+                let dx = x - (surface.x + hold.anchor_x);
+                let dy = y - (surface.y + hold.anchor_y);
+                if dx.hypot(dy) > MOVE_SLOP {
+                    self.hold.set(None);
+                }
+            }
+        }
+        let Some(mut drag) = (self.drag)() else { return };
         if drag.pointer_id != pointer_id {
             return;
         }
-        let raw_x = x - drag.start_x;
-        let raw_y = y - drag.start_y;
+        drag.dx = x - drag.start_x;
+        drag.dy = y - drag.start_y;
         if drag.axis.is_none() {
-            drag.axis = lock_axis(raw_x, raw_y);
-        }
-        match drag.axis {
-            Some(SwipeAxis::Horizontal) => {
-                drag.dx = raw_x;
-                drag.dy = 0.0;
-            }
-            Some(SwipeAxis::Vertical) => {
-                drag.dx = 0.0;
-                drag.dy = raw_y;
-            }
-            None => {
-                drag.dx = 0.0;
-                drag.dy = 0.0;
-            }
-        }
-        // A drag toward the already-active mode must not move the panel or preview a duplicate.
-        if let Some(direction) = drag.direction()
-            && resolve_swipe((self.mode)(), direction).is_none()
-        {
-            drag.dx = 0.0;
-            drag.dy = 0.0;
+            drag.axis = lock_axis(drag.dx, drag.dy);
         }
         self.drag.set(Some(drag));
     }
 
-    pub fn cancel(mut self) {
-        self.drag.set(None);
-    }
-
-    pub fn end(mut self, pointer_id: i32, x: f64, y: f64) {
-        let Some(drag) = (self.drag)() else {
+    pub fn end(&mut self, pointer_id: i32, x: f64, y: f64) {
+        self.hold.set(None);
+        if (self.overlay)().is_some() {
             return;
-        };
+        }
+        let Some(drag) = (self.drag)() else { return };
         if drag.pointer_id != pointer_id {
             return;
         }
+        let dx = x - drag.start_x;
+        let dy = y - drag.start_y;
         self.drag.set(None);
-        let (dx, dy) = match drag.axis {
-            Some(SwipeAxis::Horizontal) => (x - drag.start_x, 0.0),
-            Some(SwipeAxis::Vertical) => (0.0, y - drag.start_y),
-            None => (x - drag.start_x, y - drag.start_y),
-        };
         if let Some(direction) = detect_swipe(dx, dy, SwipeConfig::default()) {
-            // Ignore a swipe whose destination is the active mode: no settle, no mode change.
-            if resolve_swipe((self.mode)(), direction).is_none() {
-                return;
+            let current = (self.mode)();
+            if let Some(destination) = resolve_swipe(current, direction) {
+                self.mode.set(destination);
+                self.settle.set(Some(SettleState { direction, offset: 0.0 }));
+                self.suppress_click.set(true);
             }
-            self.suppress_click.set(true);
-            self.settle.set(Some(Settle {
-                direction,
-                offset: if matches!(direction, SwipeDirection::Left | SwipeDirection::Right) {
-                    dx
-                } else {
-                    dy
-                },
-            }));
-            self.mode.set(mode_for_swipe(direction));
         }
     }
 
-    pub fn take_suppression(mut self) -> bool {
-        let suppressed = (self.suppress_click)();
-        if suppressed {
-            self.suppress_click.set(false);
-        }
-        suppressed
+    pub fn cancel(&mut self) {
+        self.drag.set(None);
+    }
+
+    /// Consume the post-swipe suppression flag (returns whether this click should be ignored).
+    pub fn take_suppression(&mut self) -> bool {
+        let value = (self.suppress_click)();
+        self.suppress_click.set(false);
+        value
+    }
+}
+
+impl Default for KeyboardState {
+    fn default() -> Self {
+        Self::new()
     }
 }

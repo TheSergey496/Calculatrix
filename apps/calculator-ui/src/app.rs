@@ -9,20 +9,8 @@ use dioxus::prelude::*;
 pub fn App() -> Element {
     let settings = AppSettings::default();
 
-    let session = SessionState {
-        buffer: use_signal(InputBuffer::new),
-        history: use_signal(Vec::new),
-        error: use_signal(|| None),
-        input_node: use_signal(|| None),
-        history_limit: settings.history_limit,
-        precision: settings.precision,
-    };
-    let keyboard = KeyboardState {
-        mode: use_signal(|| KeyboardMode::Basic),
-        drag: use_signal(|| None),
-        settle: use_signal(|| None),
-        suppress_click: use_signal(|| false),
-    };
+    let session = SessionState::new();
+    let keyboard = KeyboardState::new();
     let theme = ThemeState {
         mode: use_signal(|| settings.theme),
     };

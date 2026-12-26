@@ -9,7 +9,7 @@ pub fn CalculatorWorkspace() -> Element {
     let session = use_context::<SessionState>();
     let theme = use_context::<ThemeState>();
 
-    let history_empty = session.history.read().is_empty();
+    let history_empty = session.history().is_empty();
     let theme_label = (theme.mode)().label();
 
     rsx! {
@@ -23,7 +23,7 @@ pub fn CalculatorWorkspace() -> Element {
                     button {
                         class: "ghost-button",
                         disabled: history_empty,
-                        onclick: move |_| session.clear_history(),
+                        onclick: move |_| session.history().clear(),
                         "Clear history"
                     }
                     button {

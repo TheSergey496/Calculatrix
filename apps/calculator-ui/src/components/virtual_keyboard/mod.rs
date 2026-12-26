@@ -5,6 +5,7 @@ pub mod equations;
 pub mod gesture_handler;
 pub mod keyboard_container;
 pub mod matrices;
+pub mod overlay;
 pub mod shared_row;
 
 #[cfg(test)]

@@ -34,6 +34,11 @@ fn flatten(node: &Notation, out: &mut String) {
             flatten(denominator, out);
             out.push(')');
         }
+        Notation::Structured { slots, .. } => {
+            for slot in slots {
+                flatten(slot, out);
+            }
+        }
     }
 }
 

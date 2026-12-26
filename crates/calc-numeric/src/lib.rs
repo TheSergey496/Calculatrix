@@ -1,9 +1,17 @@
 //! AST evaluation, scalar mathematics, numeric formatting and rounding policy.
 //!
 //! Boundary: never parses text, never touches storage or UI.
+//!
+//! Calculus evaluation is deliberately partial and explicit: functions, constants, powers and
+//! *finite* summations/products compute; derivatives, differentials, the imaginary unit and
+//! infinite bounds report [`CalcError::Unsupported`] rather than pretending to produce a value.
+//! Rendering never depends on any of this succeeding.
 #![forbid(unsafe_code)]
 
-use calc_domain::{BinaryOp, CalcError, Expr, Precision};
+use calc_domain::{BigOpKind, BinaryOp, CalcError, Constant, Expr, Function, Precision};
+
+/// Maximum number of terms a finite summation/product will expand before refusing.
+const MAX_TERMS: f64 = 100_000.0;
 
 /// Evaluates a parsed expression to a real number, unrounded.
 ///
@@ -11,16 +19,57 @@ use calc_domain::{BinaryOp, CalcError, Expr, Precision};
 /// can show incomplete or malformed input, never so it can be evaluated. Evaluation always
 /// runs on the strict parser's output, which never contains them; these arms keep the match
 /// exhaustive and make the rendering/evaluation separation explicit.
-// Exact float comparison is intentional: only a true zero denominator is an error.
-#[allow(clippy::float_cmp)]
 pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
+    let mut scope: Vec<(char, f64)> = Vec::new();
+    eval(expr, &mut scope)
+}
+
+fn eval(expr: &Expr, scope: &mut Vec<(char, f64)>) -> Result<f64, CalcError> {
     match expr {
         Expr::Number { value, .. } => Ok(*value),
-        // A hole only ever comes from the total editing parser; it is not a value.
         Expr::Hole { .. } => Err(CalcError::UnexpectedEnd),
         Expr::Invalid { span } => Err(CalcError::UnexpectedCharacter { at: span.start }),
         Expr::Seq { span, .. } => Err(CalcError::ExpectedOperator { at: span.start }),
-        Expr::Neg { operand, .. } => Ok(-evaluate(operand)?),
+        Expr::Neg { operand, .. } => Ok(-eval(operand, scope)?),
+        Expr::Constant { constant, .. } => match constant {
+            Constant::Pi => Ok(std::f64::consts::PI),
+            Constant::E => Ok(std::f64::consts::E),
+            Constant::ImaginaryUnit => Err(CalcError::Unsupported {
+                feature: "Complex numbers",
+            }),
+        },
+        Expr::Infinity { .. } => Err(CalcError::Unsupported {
+            feature: "Infinity as a value",
+        }),
+        Expr::Variable { name, span } => scope
+            .iter()
+            .rev()
+            .find(|(bound, _)| bound == name)
+            .map(|(_, value)| *value)
+            .ok_or(CalcError::UnknownVariable { at: span.start }),
+        Expr::Call {
+            function,
+            arg,
+            name_span,
+            ..
+        } => {
+            let x = eval(arg, scope)?;
+            apply_function(*function, x, name_span.start)
+        }
+        Expr::BigOp {
+            kind,
+            index,
+            lower,
+            upper,
+            body,
+            ..
+        } => eval_big_op(*kind, index, lower, upper, body, scope),
+        Expr::Derivative { .. } => Err(CalcError::Unsupported {
+            feature: "Symbolic differentiation",
+        }),
+        Expr::Differential { .. } => Err(CalcError::Unsupported {
+            feature: "Differentials",
+        }),
         Expr::Binary {
             op,
             lhs,
@@ -28,8 +77,8 @@ pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
             op_span,
             ..
         } => {
-            let left = evaluate(lhs)?;
-            let right = evaluate(rhs)?;
+            let left = eval(lhs, scope)?;
+            let right = eval(rhs, scope)?;
             let value = match op {
                 BinaryOp::Add => left + right,
                 BinaryOp::Sub => left - right,
@@ -40,14 +89,137 @@ pub fn evaluate(expr: &Expr) -> Result<f64, CalcError> {
                     }
                     left / right
                 }
+                BinaryOp::Pow => left.powf(right),
             };
-            if value.is_finite() {
-                Ok(value)
-            } else {
-                Err(CalcError::Overflow)
-            }
+            finish(value)
         }
     }
+}
+
+/// Maps a raw floating-point result to a value or a precise error. NaN is undefined; infinities
+/// overflow. Exact float comparison is intentional: only a true zero denominator is an error.
+#[allow(clippy::float_cmp)]
+fn finish(value: f64) -> Result<f64, CalcError> {
+    if value.is_nan() {
+        Err(CalcError::Undefined)
+    } else if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(CalcError::Overflow)
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn apply_function(function: Function, x: f64, at: usize) -> Result<f64, CalcError> {
+    let value = match function {
+        Function::Sin => x.sin(),
+        Function::Cos => x.cos(),
+        Function::Tan => x.tan(),
+        Function::Cot => {
+            let s = x.sin();
+            if s == 0.0 {
+                return Err(CalcError::DivisionByZero { at });
+            }
+            x.cos() / s
+        }
+        Function::Sec => {
+            let c = x.cos();
+            if c == 0.0 {
+                return Err(CalcError::DivisionByZero { at });
+            }
+            1.0 / c
+        }
+        Function::Csc => {
+            let s = x.sin();
+            if s == 0.0 {
+                return Err(CalcError::DivisionByZero { at });
+            }
+            1.0 / s
+        }
+        Function::Asin => {
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(CalcError::Undefined);
+            }
+            x.asin()
+        }
+        Function::Acos => {
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(CalcError::Undefined);
+            }
+            x.acos()
+        }
+        Function::Atan => x.atan(),
+        Function::Acot => {
+            if x == 0.0 {
+                std::f64::consts::FRAC_PI_2
+            } else if x > 0.0 {
+                (1.0 / x).atan()
+            } else {
+                (1.0 / x).atan() + std::f64::consts::PI
+            }
+        }
+        Function::Asec => {
+            if x == 0.0 || x.abs() < 1.0 {
+                return Err(CalcError::Undefined);
+            }
+            (1.0 / x).acos()
+        }
+        Function::Acsc => {
+            if x == 0.0 || x.abs() < 1.0 {
+                return Err(CalcError::Undefined);
+            }
+            (1.0 / x).asin()
+        }
+    };
+    finish(value)
+}
+
+#[allow(clippy::float_cmp, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn eval_big_op(
+    kind: BigOpKind,
+    index: &Expr,
+    lower: &Expr,
+    upper: &Expr,
+    body: &Expr,
+    scope: &mut Vec<(char, f64)>,
+) -> Result<f64, CalcError> {
+    if matches!(upper, Expr::Infinity { .. }) {
+        return Err(CalcError::Unsupported {
+            feature: "Infinite summation/product",
+        });
+    }
+    let Expr::Variable { name, .. } = index else {
+        return Err(CalcError::InvalidBounds);
+    };
+    let lo = eval(lower, scope)?;
+    let hi = eval(upper, scope)?;
+    if lo.fract().abs() > 1e-9 || hi.fract().abs() > 1e-9 || lo > hi {
+        return Err(CalcError::InvalidBounds);
+    }
+    let count = hi - lo + 1.0;
+    if count > MAX_TERMS {
+        return Err(CalcError::TooManyTerms);
+    }
+    let count = count as usize;
+    let mut acc = match kind {
+        BigOpKind::Sum => 0.0,
+        BigOpKind::Prod => 1.0,
+    };
+    for step in 0..count {
+        let k = lo + step as f64;
+        scope.push((*name, k));
+        let term = eval(body, scope);
+        scope.pop();
+        let term = term?;
+        acc = match kind {
+            BigOpKind::Sum => acc + term,
+            BigOpKind::Prod => acc * term,
+        };
+        if !acc.is_finite() {
+            return finish(acc);
+        }
+    }
+    finish(acc)
 }
 
 /// The one rounding policy. Ten significant-looking decimals by default; `precision` decides.
@@ -123,6 +295,10 @@ mod tests {
         )
     }
 
+    fn value(input: &str) -> f64 {
+        evaluate(&parse(input).unwrap()).unwrap()
+    }
+
     #[test]
     fn arithmetic_and_precedence() {
         assert_eq!(calc("2+3*4").unwrap(), "14");
@@ -172,11 +348,7 @@ mod tests {
                 let raw = evaluate(&parse(input).unwrap()).unwrap();
                 let shown = format_real(raw, precision);
                 let rounded = round_real(raw, precision);
-                assert_eq!(
-                    format_real(rounded, precision),
-                    shown,
-                    "{input} @ {decimals}"
-                );
+                assert_eq!(format_real(rounded, precision), shown, "{input} @ {decimals}");
                 assert_eq!(evaluate(&parse(&shown).unwrap()).unwrap(), rounded);
             }
         }
@@ -219,7 +391,89 @@ mod tests {
                 }],
                 span: point,
             })
-            .is_err()
+                .is_err()
         );
+    }
+
+    #[test]
+    fn powers_evaluate_with_correct_precedence() {
+        assert_eq!(calc("2^10").unwrap(), "1024");
+        assert_eq!(calc("-2^2").unwrap(), "-4");
+        assert_eq!(calc("2^3^2").unwrap(), "512");
+        assert_eq!(calc("9^0.5").unwrap(), "3");
+        assert_eq!(calc("2^-2").unwrap(), "0.25");
+    }
+
+    #[test]
+    fn power_domain_errors() {
+        assert_eq!(calc("(-8)^0.5"), Err(CalcError::Undefined));
+        assert_eq!(calc("0^-1"), Err(CalcError::Overflow));
+    }
+
+    #[test]
+    fn constants_and_trig_evaluate_in_radians() {
+        assert!((value("pi") - std::f64::consts::PI).abs() < 1e-12);
+        assert!((value("e") - std::f64::consts::E).abs() < 1e-12);
+        assert!(value("sin(0)").abs() < 1e-12);
+        assert!((value("cos(0)") - 1.0).abs() < 1e-12);
+        assert!((value("sin(pi/2)") - 1.0).abs() < 1e-9);
+        assert!((value("tan(pi/4)") - 1.0).abs() < 1e-9);
+        assert!((value("asin(1)") - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((value("atan(1)") - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reciprocal_trig_and_domain_errors() {
+        assert!((value("sec(0)") - 1.0).abs() < 1e-12);
+        assert!((value("csc(pi/2)") - 1.0).abs() < 1e-9);
+        assert!(matches!(
+            evaluate(&parse("cot(0)").unwrap()),
+            Err(CalcError::DivisionByZero { .. })
+        ));
+        assert_eq!(calc("asin(2)"), Err(CalcError::Undefined));
+        assert_eq!(calc("asec(0.5)"), Err(CalcError::Undefined));
+    }
+
+    #[test]
+    fn finite_summation_and_product_evaluate() {
+        assert_eq!(calc("sum(k,1,10,k)").unwrap(), "55");
+        assert_eq!(calc("sum(k,1,4,k^2)").unwrap(), "30");
+        assert_eq!(calc("prod(k,1,5,k)").unwrap(), "120");
+        assert_eq!(calc("sum(k,0,3,2^k)").unwrap(), "15");
+        assert_eq!(calc("sum(k,1,100,1/k^2)").unwrap(), "1.6349839002");
+    }
+
+    #[test]
+    fn summation_bounds_are_validated() {
+        assert_eq!(calc("sum(k,1,0,k)"), Err(CalcError::InvalidBounds));
+        assert_eq!(calc("sum(k,1.5,3,k)"), Err(CalcError::InvalidBounds));
+        assert_eq!(calc("sum(k,1,1000000,k)"), Err(CalcError::TooManyTerms));
+        assert!(matches!(
+            evaluate(&parse("sum(k,1,inf,k)").unwrap()),
+            Err(CalcError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn deferred_calculus_operations_are_explicitly_unsupported() {
+        for input in ["diff(x,x^2)", "pdiff(y,f)", "d(x)", "i", "2*i"] {
+            assert!(
+                matches!(
+                    evaluate(&parse(input).unwrap()),
+                    Err(CalcError::Unsupported { .. })
+                ),
+                "{input:?} should be explicitly unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn free_variables_are_unknown_until_bound() {
+        assert!(matches!(
+            evaluate(&parse("x+1").unwrap()),
+            Err(CalcError::UnknownVariable { .. })
+        ));
+        // The index is bound inside the body, so this evaluates.
+        assert_eq!(calc("sum(k,1,3,k)").unwrap(), "6");
     }
 }

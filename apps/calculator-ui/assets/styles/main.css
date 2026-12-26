@@ -315,3 +315,114 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
     .caret, .keyboard-panel { animation: none; }
     .key, .cursor-key, .keyboard-panel { transition: none; }
 }
+
+/* Phase Two additions: structured notation, grouped-key overlays, new token classes.
+   Append after main.css so these override the Basic/Calculus grid geometry. */
+
+.basic-panel {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.calculus-panel {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-rows: minmax(0, 1fr);
+}
+
+/* Token colours for the new semantic classes (reuse existing palette variables). */
+.tok-constant { color: var(--accent, #7aa2f7); }
+.tok-function { color: var(--function, #bb9af7); font-style: italic; }
+.tok-variable { color: var(--variable, #9ece6a); font-style: italic; }
+
+/* Indivisible function / constant leaves: no per-character selection. */
+.tok { user-select: none; }
+
+/* Editable slot: a tappable region that holds a full sub-expression. */
+.math-slot {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0.6em;
+    min-height: 1em;
+    border-radius: 4px;
+    cursor: text;
+}
+.math-slot:empty {
+    outline: 1px dashed var(--slot-outline, rgba(122, 162, 247, 0.5));
+    outline-offset: 1px;
+}
+
+/* Function application: name + parenthesised argument. */
+.math-call { display: inline-flex; align-items: center; }
+
+/* Power: base with a raised exponent. */
+.math-power { display: inline-flex; align-items: flex-start; }
+.math-sup {
+    font-size: 0.7em;
+    line-height: 1;
+    transform: translateY(-0.5em);
+    display: inline-flex;
+    align-items: center;
+}
+
+/* Summation / product: stacked limits beside the body. */
+.math-bigop { display: inline-flex; align-items: center; gap: 0.15em; }
+.math-bigop-scripts {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+}
+.math-bigop-sym { font-size: 1.5em; line-height: 1; }
+.math-bigop-upper, .math-bigop-lower {
+    font-size: 0.65em;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.1em;
+}
+.math-bigop-body { display: inline-flex; align-items: center; }
+
+/* Derivative operator: d/dx fraction followed by the parenthesised operand. */
+.math-deriv { display: inline-flex; align-items: center; gap: 0.1em; }
+.math-diff { display: inline-flex; align-items: center; }
+
+/* Grouped key: subtle plus indicator in the top-right corner. */
+.key.is-grouped { position: relative; }
+.key-group-indicator {
+    position: absolute;
+    top: 3px;
+    right: 5px;
+    font-size: 0.6em;
+    line-height: 1;
+    opacity: 0.55;
+    pointer-events: none;
+}
+
+/* Long-press overlay, positioned in surface-relative coordinates by the component. */
+.key-overlay {
+    position: absolute;
+    z-index: 40;
+    display: grid;
+    grid-auto-flow: row;
+    grid-template-columns: repeat(auto-fit, 56px);
+    gap: 0;
+    padding: 6px;
+    background: var(--overlay-bg, #1a1b26);
+    border: 1px solid var(--overlay-border, rgba(122, 162, 247, 0.35));
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.key-overlay-option {
+    width: 56px;
+    height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    font-size: 0.95rem;
+    color: var(--overlay-fg, #c0caf5);
+    user-select: none;
+}
+.key-overlay-option.is-selected {
+    background: var(--accent, #7aa2f7);
+    color: var(--accent-fg, #1a1b26);
+}

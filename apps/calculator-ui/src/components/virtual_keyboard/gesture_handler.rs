@@ -57,10 +57,11 @@ impl KeyboardMode {
         }
     }
 
+    /// Modes with live mathematics. Phase Two brings Calculus online alongside Basic.
     #[allow(dead_code)]
     #[must_use]
     pub const fn available(self) -> bool {
-        matches!(self, Self::Basic)
+        matches!(self, Self::Basic | Self::Calculus)
     }
 
     #[allow(dead_code)]
@@ -68,8 +69,9 @@ impl KeyboardMode {
     pub const fn phase(self) -> &'static str {
         match self {
             Self::Basic => "P1",
-            Self::Equations | Self::Matrices => "P3",
-            Self::Calculus => "P4",
+            Self::Calculus => "P2",
+            Self::Equations => "P2.5",
+            Self::Matrices => "P3",
         }
     }
 }
@@ -251,9 +253,9 @@ mod tests {
             SwipeDirection::Left,
             SwipeDirection::Up,
         ]
-        .into_iter()
-        .map(mode_for_swipe)
-        .collect();
+            .into_iter()
+            .map(mode_for_swipe)
+            .collect();
         for mode in KeyboardMode::ALL {
             assert!(reached.contains(&mode), "{mode:?} is unreachable");
         }
@@ -370,13 +372,10 @@ mod tests {
     }
 
     #[test]
-    fn only_basic_is_implemented_in_phase_one() {
+    fn basic_and_calculus_are_live_in_phase_two() {
         assert!(KeyboardMode::Basic.available());
-        for mode in [
-            KeyboardMode::Equations,
-            KeyboardMode::Calculus,
-            KeyboardMode::Matrices,
-        ] {
+        assert!(KeyboardMode::Calculus.available());
+        for mode in [KeyboardMode::Equations, KeyboardMode::Matrices] {
             assert!(!mode.available());
         }
     }

@@ -1,21 +1,11 @@
 [package]
 name = "calculator-ui"
-version.workspace      = true
-edition.workspace      = true
-rust-version.workspace = true
-license.workspace      = true
-publish.workspace      = true
-
-[[bin]]
-name = "calculatrix"
-path = "src/main.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
 
 [dependencies]
-calc-application = { workspace = true }
-dioxus           = { workspace = true }
-
-# P2: fluent-bundle, unic-langid, serde, tracing
-# [target.'cfg(not(target_os = "android"))'.dependencies] dirs = "6"   # P2
-
-[lints]
-workspace = true
+dioxus = { workspace = true }
+calc-application = { path = "../../crates/calc-application" }
+tokio = { version = "1", features = ["time"] }
