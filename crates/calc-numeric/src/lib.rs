@@ -6,12 +6,24 @@
 //! *finite* summations/products compute; derivatives, differentials, the imaginary unit and
 //! infinite bounds report [`CalcError::Unsupported`] rather than pretending to produce a value.
 //! Rendering never depends on any of this succeeding.
+//!
+//! Trigonometric identities are recognised *structurally*: an argument that is an exact rational
+//! multiple of `pi` (built from the `pi` constant, numbers and `+ - * /`) is reduced modulo `2pi`
+//! and evaluated at its exact special-angle value. This removes artifacts such as
+//! `sin(pi) = 1.22e-16` without ever rounding a genuinely tiny nonzero result: a bare numeric
+//! argument (no `pi` in the tree) is never snapped, so `sin(1e-16)` and `sin(3.14159)` keep their
+//! true floating-point values.
 #![forbid(unsafe_code)]
 
 use calc_domain::{BigOpKind, BinaryOp, CalcError, Constant, Expr, Function, Precision};
 
 /// Maximum number of terms a finite summation/product will expand before refusing.
 const MAX_TERMS: f64 = 100_000.0;
+
+/// `sqrt(3)/2`, the sine of `pi/3` and cosine of `pi/6`.
+const SQRT_3_OVER_2: f64 = 0.866_025_403_784_438_6;
+/// `sqrt(3)`, the tangent of `pi/3`.
+const SQRT_3: f64 = 1.732_050_807_568_877_2;
 
 /// Evaluates a parsed expression to a real number, unrounded.
 ///
@@ -53,6 +65,11 @@ fn eval(expr: &Expr, scope: &mut Vec<(char, f64)>) -> Result<f64, CalcError> {
             name_span,
             ..
         } => {
+            // Exact-angle recognition runs on the *expression*, so only a symbolic `pi` multiple
+            // is snapped; a plain numeric argument always takes the ordinary floating-point path.
+            if let Some(exact) = exact_trig(*function, arg, name_span.start) {
+                return exact;
+            }
             let x = eval(arg, scope)?;
             apply_function(*function, x, name_span.start)
         }
@@ -140,15 +157,15 @@ fn apply_function(function: Function, x: f64, at: usize) -> Result<f64, CalcErro
             if !(-1.0..=1.0).contains(&x) {
                 return Err(CalcError::Undefined);
             }
-            x.asin()
+            exact_inverse(function, x).unwrap_or_else(|| x.asin())
         }
         Function::Acos => {
             if !(-1.0..=1.0).contains(&x) {
                 return Err(CalcError::Undefined);
             }
-            x.acos()
+            exact_inverse(function, x).unwrap_or_else(|| x.acos())
         }
-        Function::Atan => x.atan(),
+        Function::Atan => exact_inverse(function, x).unwrap_or_else(|| x.atan()),
         Function::Acot => {
             if x == 0.0 {
                 std::f64::consts::FRAC_PI_2
@@ -172,6 +189,256 @@ fn apply_function(function: Function, x: f64, at: usize) -> Result<f64, CalcErro
         }
     };
     finish(value)
+}
+
+// ---------------------------------------------------------------------------
+// Exact special-angle recognition
+// ---------------------------------------------------------------------------
+
+/// Recognises an argument that is an exact rational multiple of `pi`, returning `(num, den)`
+/// with `den > 0`. Only expressions that *structurally contain* the `pi` constant qualify; a
+/// bare number never does, which is what keeps genuinely tiny values (`sin(1e-16)`) and nearby
+/// non-special angles (`sin(3.14159)`) on the ordinary floating-point path.
+fn pi_rational(expr: &Expr) -> Option<(i64, i64)> {
+    match expr {
+        Expr::Constant {
+            constant: Constant::Pi,
+            ..
+        } => Some((1, 1)),
+        Expr::Neg { operand, .. } => pi_rational(operand).map(|(n, d)| (-n, d)),
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinaryOp::Add | BinaryOp::Sub => {
+                let (a, b) = pi_rational(lhs)?;
+                let (c, d) = pi_rational(rhs)?;
+                let cb = c.checked_mul(b)?;
+                let num = a.checked_mul(d)?.checked_add(if *op == BinaryOp::Add {
+                    cb
+                } else {
+                    cb.checked_neg()?
+                })?;
+                let den = b.checked_mul(d)?;
+                Some(reduce(num, den))
+            }
+            BinaryOp::Mul => {
+                if let Expr::Number { value, .. } = lhs.as_ref() {
+                    let (n, d) = pi_rational(rhs)?;
+                    let (cn, cd) = rational_coefficient(*value)?;
+                    Some(reduce(cn.checked_mul(n)?, cd.checked_mul(d)?))
+                } else if let Expr::Number { value, .. } = rhs.as_ref() {
+                    let (n, d) = pi_rational(lhs)?;
+                    let (cn, cd) = rational_coefficient(*value)?;
+                    Some(reduce(cn.checked_mul(n)?, cd.checked_mul(d)?))
+                } else {
+                    None
+                }
+            }
+            BinaryOp::Div => {
+                let Expr::Number { value, .. } = rhs.as_ref() else {
+                    return None;
+                };
+                if *value == 0.0 {
+                    return None;
+                }
+                let (n, d) = pi_rational(lhs)?;
+                let (cn, cd) = rational_coefficient(*value)?;
+                if cn == 0 {
+                    return None;
+                }
+                Some(reduce(n.checked_mul(cd)?, d.checked_mul(cn)?))
+            }
+            BinaryOp::Pow => None,
+        },
+        _ => None,
+    }
+}
+
+/// Reconstructs a small-denominator rational approximation of a numeric coefficient with a
+/// *relative* tolerance. A nonzero value is never approximated as zero, so a tiny coefficient
+/// such as `1e-300` in `sin(1e-300*pi)` is rejected and the genuine tiny result is preserved.
+#[allow(clippy::cast_possible_truncation)]
+fn rational_coefficient(x: f64) -> Option<(i64, i64)> {
+    if x == 0.0 {
+        return Some((0, 1));
+    }
+    if !x.is_finite() {
+        return None;
+    }
+    for den in 1i64..=12 {
+        let scaled = x * den as f64;
+        let num = scaled.round() as i64;
+        if num == 0 || num.abs() > 1_000_000_000 {
+            continue;
+        }
+        if (scaled - num as f64).abs() <= 1e-9 * scaled.abs() {
+            return Some(reduce(num, den));
+        }
+    }
+    None
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.max(1)
+}
+
+/// Reduces a fraction and normalises the sign so the denominator is positive.
+fn reduce(num: i64, den: i64) -> (i64, i64) {
+    if den == 0 {
+        return (num, 1);
+    }
+    let (mut n, mut d) = (num, den);
+    if d < 0 {
+        n = -n;
+        d = -d;
+    }
+    let g = gcd(n, d);
+    (n / g, d / g)
+}
+
+/// Exact sine of a reduced reference angle `num/den * pi` in `[0, pi/2]`, when it is one of the
+/// classic special angles. `None` for anything outside the table.
+fn sin_reference(num: i64, den: i64) -> Option<f64> {
+    match (num, den) {
+        (0, _) => Some(0.0),
+        (1, 6) => Some(0.5),
+        (1, 4) => Some(std::f64::consts::FRAC_1_SQRT_2),
+        (1, 3) => Some(SQRT_3_OVER_2),
+        (1, 2) => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Exact cosine of a reduced reference angle `num/den * pi` in `[0, pi/2]`.
+fn cos_reference(num: i64, den: i64) -> Option<f64> {
+    match (num, den) {
+        (0, _) => Some(1.0),
+        (1, 6) => Some(SQRT_3_OVER_2),
+        (1, 4) => Some(std::f64::consts::FRAC_1_SQRT_2),
+        (1, 3) => Some(0.5),
+        (1, 2) => Some(0.0),
+        _ => None,
+    }
+}
+
+/// Evaluates a forward trigonometric call exactly when its argument is a recognised rational
+/// multiple of `pi`. The angle is reduced modulo `2pi` first (so `sin(100*pi)` is exactly zero),
+/// then mapped to a reference angle with quadrant signs. Non-table rationals still benefit from
+/// the exact reduction and are evaluated at the reduced angle.
+#[allow(clippy::cast_precision_loss)]
+fn exact_trig(function: Function, arg: &Expr, at: usize) -> Option<Result<f64, CalcError>> {
+    if !matches!(
+        function,
+        Function::Sin | Function::Cos | Function::Tan | Function::Cot | Function::Sec | Function::Csc
+    ) {
+        return None;
+    }
+    let (n, d) = pi_rational(arg)?;
+    let (n, d) = reduce(n, d);
+    let period = d.checked_mul(2)?;
+    let r = n.rem_euclid(period);
+
+    // Reference angle in `[0, pi/2]` plus the signs of sine and cosine in this quadrant.
+    let (ref_n, ref_d, sign_s, sign_c) = if 2 * r <= d {
+        (r, d, 1.0, 1.0)
+    } else if r <= d {
+        (d - r, d, 1.0, -1.0)
+    } else if 2 * r <= 3 * d {
+        (r - d, d, -1.0, -1.0)
+    } else {
+        (period - r, d, -1.0, 1.0)
+    };
+    let (ref_n, ref_d) = reduce(ref_n, ref_d);
+
+    let (Some(s), Some(c)) = (sin_reference(ref_n, ref_d), cos_reference(ref_n, ref_d)) else {
+        // Recognised rational, but not a classic special angle: evaluate at the exactly reduced
+        // angle rather than the (possibly huge) original argument.
+        let angle = (r as f64 / d as f64) * std::f64::consts::PI;
+        return Some(apply_function(function, angle, at));
+    };
+    let s = sign_s * s;
+    let c = sign_c * c;
+
+    let value = match function {
+        Function::Sin => s,
+        Function::Cos => c,
+        Function::Tan => {
+            if c == 0.0 {
+                return Some(Err(CalcError::Undefined));
+            }
+            s / c
+        }
+        Function::Cot => {
+            if s == 0.0 {
+                return Some(Err(CalcError::DivisionByZero { at }));
+            }
+            c / s
+        }
+        Function::Sec => {
+            if c == 0.0 {
+                return Some(Err(CalcError::DivisionByZero { at }));
+            }
+            1.0 / c
+        }
+        Function::Csc => {
+            if s == 0.0 {
+                return Some(Err(CalcError::DivisionByZero { at }));
+            }
+            1.0 / s
+        }
+        _ => return None,
+    };
+    Some(finish(value))
+}
+
+/// Exact inverse-trig values for the classic special *values*. Only an exact floating-point
+/// match snaps, so `asin(0.5000000001)` is untouched.
+#[allow(clippy::float_cmp)]
+fn exact_inverse(function: Function, x: f64) -> Option<f64> {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI};
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    match function {
+        Function::Asin => match x {
+            0.0 => Some(0.0),
+            1.0 => Some(FRAC_PI_2),
+            -1.0 => Some(-FRAC_PI_2),
+            0.5 => Some(FRAC_PI_6),
+            -0.5 => Some(-FRAC_PI_6),
+            v if v == h => Some(FRAC_PI_4),
+            v if v == -h => Some(-FRAC_PI_4),
+            v if v == SQRT_3_OVER_2 => Some(FRAC_PI_3),
+            v if v == -SQRT_3_OVER_2 => Some(-FRAC_PI_3),
+            _ => None,
+        },
+        Function::Acos => match x {
+            1.0 => Some(0.0),
+            -1.0 => Some(PI),
+            0.0 => Some(FRAC_PI_2),
+            0.5 => Some(FRAC_PI_3),
+            -0.5 => Some(2.0 * FRAC_PI_3),
+            v if v == h => Some(FRAC_PI_4),
+            v if v == -h => Some(3.0 * FRAC_PI_4),
+            v if v == SQRT_3_OVER_2 => Some(FRAC_PI_6),
+            v if v == -SQRT_3_OVER_2 => Some(5.0 * FRAC_PI_6),
+            _ => None,
+        },
+        Function::Atan => match x {
+            0.0 => Some(0.0),
+            1.0 => Some(FRAC_PI_4),
+            -1.0 => Some(-FRAC_PI_4),
+            v if v == SQRT_3 => Some(FRAC_PI_3),
+            v if v == -SQRT_3 => Some(-FRAC_PI_3),
+            v if v == 1.0 / SQRT_3 => Some(FRAC_PI_6),
+            v if v == -1.0 / SQRT_3 => Some(-FRAC_PI_6),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[allow(
@@ -352,11 +619,7 @@ mod tests {
                 let raw = evaluate(&parse(input).unwrap()).unwrap();
                 let shown = format_real(raw, precision);
                 let rounded = round_real(raw, precision);
-                assert_eq!(
-                    format_real(rounded, precision),
-                    shown,
-                    "{input} @ {decimals}"
-                );
+                assert_eq!(format_real(rounded, precision), shown, "{input} @ {decimals}");
                 assert_eq!(evaluate(&parse(&shown).unwrap()).unwrap(), rounded);
             }
         }
@@ -393,13 +656,10 @@ mod tests {
         assert!(evaluate(&Expr::Invalid { span: point }).is_err());
         assert!(
             evaluate(&Expr::Seq {
-                items: vec![Expr::Number {
-                    value: 1.0,
-                    span: point,
-                }],
+                items: vec![Expr::Number { value: 1.0, span: point }],
                 span: point,
             })
-            .is_err()
+                .is_err()
         );
     }
 
@@ -466,10 +726,7 @@ mod tests {
     fn deferred_calculus_operations_are_explicitly_unsupported() {
         for input in ["diff(x,x^2)", "pdiff(y,f)", "d(x)", "i", "2*i"] {
             assert!(
-                matches!(
-                    evaluate(&parse(input).unwrap()),
-                    Err(CalcError::Unsupported { .. })
-                ),
+                matches!(evaluate(&parse(input).unwrap()), Err(CalcError::Unsupported { .. })),
                 "{input:?} should be explicitly unsupported"
             );
         }
@@ -481,7 +738,95 @@ mod tests {
             evaluate(&parse("x+1").unwrap()),
             Err(CalcError::UnknownVariable { .. })
         ));
-        // The index is bound inside the body, so this evaluates.
         assert_eq!(calc("sum(k,1,3,k)").unwrap(), "6");
+    }
+
+    // ---- Exact special-angle handling ----------------------------------------
+
+    #[test]
+    fn sin_pi_is_exactly_zero() {
+        assert_eq!(calc("sin(pi)").unwrap(), "0");
+        assert_eq!(value("sin(pi)"), 0.0);
+        assert_eq!(calc("sin(0)").unwrap(), "0");
+        assert_eq!(calc("cos(pi)").unwrap(), "-1");
+        assert_eq!(calc("cos(0)").unwrap(), "1");
+    }
+
+    #[test]
+    fn classic_special_angles_are_exact() {
+        assert_eq!(value("sin(pi/2)"), 1.0);
+        assert_eq!(value("cos(pi/2)"), 0.0);
+        assert_eq!(value("sin(pi/6)"), 0.5);
+        assert_eq!(value("cos(pi/3)"), 0.5);
+        assert_eq!(value("tan(pi/4)"), 1.0);
+        assert_eq!(value("sin(2*pi)"), 0.0);
+        assert_eq!(value("cos(2*pi)"), 1.0);
+        assert_eq!(value("sin(-pi)"), 0.0);
+        assert_eq!(value("cos(-pi)"), -1.0);
+        assert!((value("sin(pi/4)") - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-15);
+        assert!((value("cos(pi/6)") - 0.866_025_403_784_438_6).abs() < 1e-15);
+    }
+
+    #[test]
+    fn large_multiples_reduce_exactly() {
+        assert_eq!(value("sin(100*pi)"), 0.0);
+        assert_eq!(value("cos(1000*pi)"), 1.0);
+        assert_eq!(value("sin(100*pi+pi/2)"), 1.0);
+        assert_eq!(value("sin(pi+pi)"), 0.0);
+    }
+
+    #[test]
+    fn undefined_and_zero_reciprocal_angles_are_exact() {
+        assert!(matches!(
+            evaluate(&parse("tan(pi/2)").unwrap()),
+            Err(CalcError::Undefined)
+        ));
+        assert!(matches!(
+            evaluate(&parse("cot(pi)").unwrap()),
+            Err(CalcError::DivisionByZero { .. })
+        ));
+        assert!(matches!(
+            evaluate(&parse("sec(pi/2)").unwrap()),
+            Err(CalcError::DivisionByZero { .. })
+        ));
+        assert_eq!(value("csc(pi/2)"), 1.0);
+    }
+
+    #[test]
+    fn genuinely_tiny_values_are_preserved() {
+        let tiny = value("sin(1e-16)");
+        assert!(tiny > 0.0 && tiny < 1e-15, "sin(1e-16) = {tiny}");
+        assert_eq!(value("sin(1e-300)"), 1e-300);
+        let tiny_pi = value("sin(1e-300*pi)");
+        assert!(tiny_pi > 0.0, "sin(1e-300*pi) = {tiny_pi}");
+        assert_ne!(calc("1/8000000000").unwrap(), "0");
+    }
+
+    #[test]
+    fn nearby_non_special_angles_are_not_snapped() {
+        let v = value("sin(3.14159)");
+        assert!(v > 1e-6, "sin(3.14159) = {v}");
+        let w = value("sin(0.33*pi)");
+        assert!((w - (0.33 * std::f64::consts::PI).sin()).abs() < 1e-12);
+        assert_ne!(value("cos(3.14)"), -1.0);
+    }
+
+    #[test]
+    fn inverse_special_values_are_exact() {
+        assert_eq!(value("asin(0)"), 0.0);
+        assert_eq!(value("asin(1)"), std::f64::consts::FRAC_PI_2);
+        assert_eq!(value("acos(1)"), 0.0);
+        assert_eq!(value("atan(0)"), 0.0);
+        assert!((value("asin(0.5)") - std::f64::consts::FRAC_PI_6).abs() < 1e-15);
+        assert!((value("acos(0.5)") - std::f64::consts::FRAC_PI_3).abs() < 1e-15);
+        assert!((value("atan(1)") - std::f64::consts::FRAC_PI_4).abs() < 1e-15);
+        let v = value("asin(0.5000000001)");
+        assert!((v - 0.5000000001f64.asin()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn nested_sums_with_distinct_indices_evaluate() {
+        assert_eq!(calc("sum(k,1,10,sum(n,1,k,k*n))").unwrap(), "1705");
+        assert_eq!(calc("prod(k,1,4,prod(n,1,2,k+n))").unwrap(), "43200");
     }
 }

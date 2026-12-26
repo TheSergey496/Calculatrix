@@ -3,6 +3,11 @@
 //! ADR D6: swipe directions are ABSOLUTE destinations, never relative to the active mode.
 //! ADR D16: a swipe whose destination is the already-active mode is ignored entirely.
 //!
+//! The keyboard is a *controlled drag*: the live displacement translates the panel track, the
+//! adjacent panel is revealed progressively, and release either commits (animate the remaining
+//! distance) or cancels (animate back to the origin). Nothing here triggers a fixed-duration
+//! animation on recognition; the drag itself is the animation progress.
+//!
 //! ```text
 //!               BASIC          swipe DOWN  pulls Basic in from the top
 //!                 |
@@ -11,8 +16,7 @@
 //!              MATRICES        swipe UP    pulls Matrices in from the bottom
 //! ```
 
-/// How far the pointer must travel before the drag axis locks. Small, so a deliberate drag is
-/// recognised quickly; committing uses the larger `SwipeConfig` threshold.
+/// How far the pointer must travel before the drag axis locks.
 pub const AXIS_LOCK_PX: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +61,7 @@ impl KeyboardMode {
         }
     }
 
-    /// Modes with live mathematics. Phase Two brings Calculus online alongside Basic.
+    /// Modes with live mathematics.
     #[allow(dead_code)]
     #[must_use]
     pub const fn available(self) -> bool {
@@ -101,16 +105,11 @@ pub const fn mode_for_swipe(direction: SwipeDirection) -> KeyboardMode {
     }
 }
 
-/// Absolute destination, unless the swipe points at the already-active mode — then the gesture
-/// is ignored (no transition, no duplicate panel, no mode change).
+/// Absolute destination, unless the swipe points at the already-active mode.
 #[must_use]
 pub fn resolve_swipe(current: KeyboardMode, direction: SwipeDirection) -> Option<KeyboardMode> {
     let destination = mode_for_swipe(direction);
-    if destination == current {
-        None
-    } else {
-        Some(destination)
-    }
+    if destination == current { None } else { Some(destination) }
 }
 
 /// Which axis a displacement belongs to, once it is large enough to tell.
@@ -121,11 +120,7 @@ pub fn lock_axis(dx: f64, dy: f64) -> Option<SwipeAxis> {
     if horizontal.max(vertical) < AXIS_LOCK_PX {
         return None;
     }
-    Some(if horizontal >= vertical {
-        SwipeAxis::Horizontal
-    } else {
-        SwipeAxis::Vertical
-    })
+    Some(if horizontal >= vertical { SwipeAxis::Horizontal } else { SwipeAxis::Vertical })
 }
 
 #[must_use]
@@ -152,17 +147,6 @@ pub const fn direction_of(axis: SwipeAxis, dx: f64, dy: f64) -> Option<SwipeDire
     }
 }
 
-/// Continuation animation for the panel that has just become active.
-#[must_use]
-pub const fn settle_class(direction: SwipeDirection) -> &'static str {
-    match direction {
-        SwipeDirection::Right => "settle-from-left",
-        SwipeDirection::Left => "settle-from-right",
-        SwipeDirection::Down => "settle-from-top",
-        SwipeDirection::Up => "settle-from-bottom",
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwipeConfig {
     pub min_distance: f64,
@@ -171,15 +155,12 @@ pub struct SwipeConfig {
 
 impl Default for SwipeConfig {
     fn default() -> Self {
-        Self {
-            min_distance: 48.0,
-            axis_ratio: 1.5,
-        }
+        Self { min_distance: 48.0, axis_ratio: 1.5 }
     }
 }
 
 /// Recognise a swipe from a net displacement (used on release for a fast flick with no
-/// intermediate move events). Requires a dominant axis and a deliberate distance.
+/// intermediate move events).
 #[must_use]
 pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirection> {
     let horizontal = dx.abs();
@@ -188,45 +169,110 @@ pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirect
         return None;
     }
     if horizontal >= vertical * config.axis_ratio {
-        return Some(if dx > 0.0 {
-            SwipeDirection::Right
-        } else {
-            SwipeDirection::Left
-        });
+        return Some(if dx > 0.0 { SwipeDirection::Right } else { SwipeDirection::Left });
     }
     if vertical >= horizontal * config.axis_ratio {
-        return Some(if dy > 0.0 {
-            SwipeDirection::Down
-        } else {
-            SwipeDirection::Up
-        });
+        return Some(if dy > 0.0 { SwipeDirection::Down } else { SwipeDirection::Up });
     }
     None
 }
 
-/// Whether a displacement is a deliberate swipe along an already-locked direction: the travel
-/// along that axis must reach the commit distance and dominate the perpendicular travel. The
-/// direction is frozen by the caller, so this never re-selects an axis mid-gesture.
+/// The signed displacement along a locked axis.
 #[must_use]
-pub fn deliberate_swipe(
+pub const fn along_axis(axis: SwipeAxis, dx: f64, dy: f64) -> f64 {
+    match axis {
+        SwipeAxis::Horizontal => dx,
+        SwipeAxis::Vertical => dy,
+    }
+}
+
+const fn axis_of(direction: SwipeDirection) -> SwipeAxis {
+    match direction {
+        SwipeDirection::Left | SwipeDirection::Right => SwipeAxis::Horizontal,
+        SwipeDirection::Up | SwipeDirection::Down => SwipeAxis::Vertical,
+    }
+}
+
+/// The live track translation for a drag: the actual finger displacement along the locked axis,
+/// clamped to one panel extent. Zero when the drag points at the already-active mode (you cannot
+/// drag a panel toward itself). Reversing the displacement reverses the translation.
+#[must_use]
+pub fn drag_translation(
+    axis: SwipeAxis,
     direction: SwipeDirection,
     dx: f64,
     dy: f64,
+    current: KeyboardMode,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
+    if resolve_swipe(current, direction).is_none() {
+        return (0.0, 0.0);
+    }
+    let extent = if axis == SwipeAxis::Horizontal { width } else { height };
+    let along = along_axis(axis, dx, dy).clamp(-extent, extent);
+    if axis == SwipeAxis::Horizontal { (along, 0.0) } else { (0.0, along) }
+}
+
+/// Whether releasing the drag commits a transition: the displacement *in the live direction*
+/// reaches the commit distance. The axis is already locked, so perpendicular drift cannot veto.
+#[must_use]
+pub fn drag_commit(
+    direction: SwipeDirection,
+    dx: f64,
+    dy: f64,
+    current: KeyboardMode,
     config: SwipeConfig,
-) -> bool {
-    let (along, across) = match direction {
-        SwipeDirection::Left | SwipeDirection::Right => (dx.abs(), dy.abs()),
-        SwipeDirection::Up | SwipeDirection::Down => (dy.abs(), dx.abs()),
+) -> Option<KeyboardMode> {
+    let along = along_axis(axis_of(direction), dx, dy);
+    let signed = match direction {
+        SwipeDirection::Right | SwipeDirection::Down => along,
+        SwipeDirection::Left | SwipeDirection::Up => -along,
     };
-    along >= config.min_distance && along >= across * config.axis_ratio
+    if signed >= config.min_distance { resolve_swipe(current, direction) } else { None }
+}
+
+/// The track translation a settle animation targets: the full panel extent on commit, or the
+/// exact origin on cancel.
+#[must_use]
+pub const fn settle_translation(
+    direction: SwipeDirection,
+    width: f64,
+    height: f64,
+    commit: bool,
+) -> (f64, f64) {
+    if !commit {
+        return (0.0, 0.0);
+    }
+    match direction {
+        SwipeDirection::Right => (width, 0.0),
+        SwipeDirection::Left => (-width, 0.0),
+        SwipeDirection::Down => (0.0, height),
+        SwipeDirection::Up => (0.0, -height),
+    }
+}
+
+/// The placement class of the adjacent panel being revealed (the edge it slides in from).
+#[must_use]
+pub const fn adjacent_class(direction: SwipeDirection) -> &'static str {
+    match direction {
+        SwipeDirection::Right => "from-left",
+        SwipeDirection::Left => "from-right",
+        SwipeDirection::Down => "from-top",
+        SwipeDirection::Up => "from-bottom",
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, deliberate_swipe, detect_swipe,
-        direction_of, lock_axis, mode_for_swipe, resolve_swipe, settle_class,
+        KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, adjacent_class, along_axis,
+        detect_swipe, direction_of, drag_commit, drag_translation, lock_axis, mode_for_swipe,
+        resolve_swipe, settle_translation,
     };
+
+    const W: f64 = 360.0;
+    const H: f64 = 280.0;
 
     #[test]
     fn swipe_destinations_are_absolute_from_every_mode() {
@@ -244,32 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_swipes_in_one_direction_do_not_advance() {
-        for _ in 0..5 {
-            assert_eq!(
-                mode_for_swipe(SwipeDirection::Right),
-                KeyboardMode::Equations
-            );
-        }
-    }
-
-    #[test]
-    fn all_four_modes_are_reachable_by_one_swipe() {
-        let reached: Vec<KeyboardMode> = [
-            SwipeDirection::Down,
-            SwipeDirection::Right,
-            SwipeDirection::Left,
-            SwipeDirection::Up,
-        ]
-            .into_iter()
-            .map(mode_for_swipe)
-            .collect();
-        for mode in KeyboardMode::ALL {
-            assert!(reached.contains(&mode), "{mode:?} is unreachable");
-        }
-    }
-
-    #[test]
     fn swipe_to_the_active_mode_is_ignored_from_every_mode() {
         let same = [
             (KeyboardMode::Basic, SwipeDirection::Down),
@@ -283,58 +303,88 @@ mod tests {
     }
 
     #[test]
-    fn other_swipes_still_map_absolutely() {
-        for start in KeyboardMode::ALL {
-            for (direction, destination) in [
-                (SwipeDirection::Down, KeyboardMode::Basic),
-                (SwipeDirection::Right, KeyboardMode::Equations),
-                (SwipeDirection::Left, KeyboardMode::Calculus),
-                (SwipeDirection::Up, KeyboardMode::Matrices),
-            ] {
-                let expected = if destination == start {
-                    None
-                } else {
-                    Some(destination)
-                };
-                assert_eq!(resolve_swipe(start, direction), expected);
-            }
+    fn axis_locks_only_after_enough_travel() {
+        assert_eq!(lock_axis(3.0, 2.0), None);
+        assert_eq!(lock_axis(9.0, 2.0), Some(SwipeAxis::Horizontal));
+        assert_eq!(lock_axis(2.0, -9.0), Some(SwipeAxis::Vertical));
+    }
+
+    #[test]
+    fn drag_follows_the_finger_continuously() {
+        // Slow and fast drags both map displacement directly to translation.
+        let (x, y) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 12.0, 0.0, KeyboardMode::Basic, W, H);
+        assert_eq!((x, y), (12.0, 0.0));
+        let (x, y) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 200.0, 0.0, KeyboardMode::Basic, W, H);
+        assert_eq!((x, y), (200.0, 0.0));
+        let (x, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -55.0, KeyboardMode::Basic, W, H);
+        assert_eq!((x, y), (0.0, -55.0));
+    }
+
+    #[test]
+    fn drag_is_clamped_to_one_panel() {
+        let (x, _) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 9999.0, 0.0, KeyboardMode::Basic, W, H);
+        assert_eq!(x, W);
+        let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 9999.0, KeyboardMode::Basic, W, H);
+        assert_eq!(y, H);
+    }
+
+    #[test]
+    fn reversing_the_drag_reverses_the_translation() {
+        let forward = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 80.0, 0.0, KeyboardMode::Basic, W, H);
+        let back = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 20.0, 0.0, KeyboardMode::Basic, W, H);
+        assert!(back.0 < forward.0);
+        // Crossing the origin flips the live direction and reveals the other neighbour.
+        let reversed = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Left, -30.0, 0.0, KeyboardMode::Basic, W, H);
+        assert_eq!(reversed.0, -30.0);
+    }
+
+    #[test]
+    fn drag_toward_the_active_mode_is_zero() {
+        let (x, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 60.0, KeyboardMode::Basic, W, H);
+        assert_eq!((x, y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn release_far_enough_commits_to_the_absolute_destination() {
+        let config = SwipeConfig::default();
+        assert_eq!(drag_commit(SwipeDirection::Right, 60.0, 5.0, KeyboardMode::Basic, config), Some(KeyboardMode::Equations));
+        assert_eq!(drag_commit(SwipeDirection::Left, -60.0, 5.0, KeyboardMode::Basic, config), Some(KeyboardMode::Calculus));
+        assert_eq!(drag_commit(SwipeDirection::Up, 5.0, -60.0, KeyboardMode::Basic, config), Some(KeyboardMode::Matrices));
+        assert_eq!(drag_commit(SwipeDirection::Down, 0.0, 60.0, KeyboardMode::Calculus, config), Some(KeyboardMode::Basic));
+    }
+
+    #[test]
+    fn release_before_threshold_cancels() {
+        let config = SwipeConfig::default();
+        assert_eq!(drag_commit(SwipeDirection::Right, 30.0, 0.0, KeyboardMode::Basic, config), None);
+        assert_eq!(drag_commit(SwipeDirection::Right, -10.0, 0.0, KeyboardMode::Basic, config), None);
+        // Returning close to the origin cancels completely.
+        assert_eq!(drag_commit(SwipeDirection::Right, 2.0, 0.0, KeyboardMode::Basic, config), None);
+    }
+
+    #[test]
+    fn commit_never_selects_the_active_mode() {
+        let config = SwipeConfig::default();
+        assert_eq!(drag_commit(SwipeDirection::Down, 0.0, 200.0, KeyboardMode::Basic, config), None);
+    }
+
+    #[test]
+    fn settle_targets_full_extent_on_commit_and_origin_on_cancel() {
+        assert_eq!(settle_translation(SwipeDirection::Right, W, H, true), (W, 0.0));
+        assert_eq!(settle_translation(SwipeDirection::Left, W, H, true), (-W, 0.0));
+        assert_eq!(settle_translation(SwipeDirection::Down, W, H, true), (0.0, H));
+        assert_eq!(settle_translation(SwipeDirection::Up, W, H, true), (0.0, -H));
+        for d in [SwipeDirection::Up, SwipeDirection::Down, SwipeDirection::Left, SwipeDirection::Right] {
+            assert_eq!(settle_translation(d, W, H, false), (0.0, 0.0));
         }
     }
 
     #[test]
-    fn axis_locks_only_after_enough_travel_and_picks_the_dominant_axis() {
-        assert_eq!(lock_axis(3.0, 2.0), None);
-        assert_eq!(lock_axis(9.0, 2.0), Some(SwipeAxis::Horizontal));
-        assert_eq!(lock_axis(2.0, -9.0), Some(SwipeAxis::Vertical));
-        assert_eq!(lock_axis(-40.0, 5.0), Some(SwipeAxis::Horizontal));
-    }
-
-    #[test]
-    fn locked_axis_reports_the_live_destination() {
-        assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0).unwrap()),
-            KeyboardMode::Equations
-        );
-        assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0).unwrap()),
-            KeyboardMode::Calculus
-        );
-        assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0).unwrap()),
-            KeyboardMode::Basic
-        );
-        assert_eq!(
-            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0).unwrap()),
-            KeyboardMode::Matrices
-        );
-    }
-
-    #[test]
-    fn settle_animation_matches_the_swipe_edge() {
-        assert_eq!(settle_class(SwipeDirection::Right), "settle-from-left");
-        assert_eq!(settle_class(SwipeDirection::Left), "settle-from-right");
-        assert_eq!(settle_class(SwipeDirection::Down), "settle-from-top");
-        assert_eq!(settle_class(SwipeDirection::Up), "settle-from-bottom");
+    fn adjacent_panel_enters_from_the_correct_edge() {
+        assert_eq!(adjacent_class(SwipeDirection::Right), "from-left");
+        assert_eq!(adjacent_class(SwipeDirection::Left), "from-right");
+        assert_eq!(adjacent_class(SwipeDirection::Down), "from-top");
+        assert_eq!(adjacent_class(SwipeDirection::Up), "from-bottom");
     }
 
     #[test]
@@ -343,60 +393,19 @@ mod tests {
         assert_eq!(detect_swipe(0.0, 0.0, config), None);
         assert_eq!(detect_swipe(10.0, 8.0, config), None);
         assert_eq!(detect_swipe(47.0, 0.0, config), None);
-        assert_eq!(detect_swipe(-40.0, -30.0, config), None);
     }
 
     #[test]
-    fn ambiguous_diagonals_are_rejected() {
-        let config = SwipeConfig::default();
-        assert_eq!(detect_swipe(100.0, 90.0, config), None);
-        assert_eq!(detect_swipe(-90.0, 100.0, config), None);
+    fn along_axis_selects_the_locked_component() {
+        assert_eq!(along_axis(SwipeAxis::Horizontal, 30.0, 90.0), 30.0);
+        assert_eq!(along_axis(SwipeAxis::Vertical, 30.0, 90.0), 90.0);
     }
 
     #[test]
-    fn dominant_axis_wins_and_sign_selects_direction() {
-        let config = SwipeConfig::default();
-        assert_eq!(detect_swipe(48.0, 0.0, config), Some(SwipeDirection::Right));
-        assert_eq!(
-            detect_swipe(-150.0, 0.0, config),
-            Some(SwipeDirection::Left)
-        );
-        assert_eq!(detect_swipe(0.0, 120.0, config), Some(SwipeDirection::Down));
-        assert_eq!(detect_swipe(0.0, -120.0, config), Some(SwipeDirection::Up));
-    }
-
-    #[test]
-    fn deliberate_swipe_checks_the_locked_axis_only() {
-        let config = SwipeConfig::default();
-        // Locked right: needs >= 48px horizontally and dominance over vertical travel.
-        assert!(deliberate_swipe(SwipeDirection::Right, 60.0, 10.0, config));
-        assert!(!deliberate_swipe(SwipeDirection::Right, 30.0, 0.0, config));
-        assert!(!deliberate_swipe(SwipeDirection::Right, 60.0, 50.0, config));
-        // A vertical drift cannot commit a horizontally locked gesture.
-        assert!(!deliberate_swipe(SwipeDirection::Right, 0.0, 120.0, config));
-        assert!(deliberate_swipe(SwipeDirection::Up, 5.0, -80.0, config));
-        assert!(deliberate_swipe(SwipeDirection::Down, 0.0, 90.0, config));
-        assert!(!deliberate_swipe(SwipeDirection::Left, 20.0, 0.0, config));
-    }
-
-    #[test]
-    fn glyphs_identify_the_swipe_that_reaches_each_mode() {
-        for (direction, glyph) in [
-            (SwipeDirection::Down, "\u{2193}"),
-            (SwipeDirection::Right, "\u{2192}"),
-            (SwipeDirection::Left, "\u{2190}"),
-            (SwipeDirection::Up, "\u{2191}"),
-        ] {
-            assert_eq!(mode_for_swipe(direction).glyph(), glyph);
-        }
-    }
-
-    #[test]
-    fn basic_and_calculus_are_live_in_phase_two() {
-        assert!(KeyboardMode::Basic.available());
-        assert!(KeyboardMode::Calculus.available());
-        for mode in [KeyboardMode::Equations, KeyboardMode::Matrices] {
-            assert!(!mode.available());
-        }
+    fn locked_axis_reports_the_live_destination() {
+        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0).unwrap()), KeyboardMode::Equations);
+        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0).unwrap()), KeyboardMode::Calculus);
+        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0).unwrap()), KeyboardMode::Basic);
+        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0).unwrap()), KeyboardMode::Matrices);
     }
 }

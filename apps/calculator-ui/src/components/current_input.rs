@@ -12,7 +12,6 @@ pub fn CurrentInput() -> Element {
     let mut session = use_context::<SessionState>();
     let node = session.notation();
     let empty = session.is_empty();
-    let length = session.text().len();
 
     rsx! {
         div {
@@ -33,7 +32,9 @@ pub fn CurrentInput() -> Element {
             }
             div {
                 class: "current-line",
-                onclick: move |_| session.set_cursor(length),
+                // Only fires when the tap lands on empty line area: every expression handler
+                // stops propagation, so symbol taps keep their structural caret position.
+                onclick: move |_| session.end(),
                 if empty {
                     span { class: "current-placeholder", "0" }
                     span { class: "caret" }

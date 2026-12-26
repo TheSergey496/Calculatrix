@@ -189,9 +189,6 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
     display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim);
 }
-/* Block layout with the math font metrics so the caret aligns to the text baseline whether the
-   expression is empty (placeholder + caret) or not. The line box grows to fit tall structures
-   (fractions, raised exponents); nothing here clips them. */
 .current-line {
     display: block; min-height: 30px; cursor: text;
     font-family: var(--font-math); font-size: 22px; line-height: 1.6;
@@ -225,12 +222,6 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 .cursor-key:active:not(:disabled) { transform: scale(0.94); }
 .cursor-key:disabled { opacity: 0.35; cursor: default; }
 
-/* Contextual bound-index key: only rendered while editing a sum/product body. */
-.cursor-index-key {
-    margin-left: auto; color: var(--variable); border-color: var(--accent);
-    font-family: var(--font-math); font-style: italic; font-weight: 600;
-}
-
 .keyboard-surface {
     position: relative; min-height: 0; padding: 6px var(--pad) var(--pad);
     touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab;
@@ -246,8 +237,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 
 .keyboard-viewport { position: relative; height: 100%; min-height: 0; overflow: hidden; border-radius: var(--radius); }
 
-/* The outline is drawn as a pseudo-element after the panels so it sits above them visually.
-   It appears while a swipe direction is locked (preview), not during a free drag. */
+/* The outline appears while a drag direction is locked (preview). */
 .keyboard-viewport.is-dragging::after {
     content: "";
     position: absolute;
@@ -258,24 +248,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
     z-index: 10;
 }
 
-/* Panels are inset inside the viewport. The keyboard is not freely dragged: a committed swipe
-   plays a discrete settle animation instead of following the finger. */
+/* The track is translated by the live finger displacement (inline transform). During a settle
+   it carries an inline CSS transition so the remaining distance animates smoothly. Panels are
+   inset inside the track; the adjacent panel sits exactly one panel extent off-screen. */
+.keyboard-track { position: absolute; inset: 0; will-change: transform; }
+
 .keyboard-panel { position: absolute; inset: var(--kb-inset); }
 
-.keyboard-viewport:not(.is-dragging) .keyboard-panel.is-current {
-    transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-/* Landing slides the newly active panel in from the edge the swipe pulled from. */
-.settle-from-left { animation: settle-left 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-.settle-from-right { animation: settle-right 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-.settle-from-top { animation: settle-top 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-.settle-from-bottom { animation: settle-bottom 220ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-
-@keyframes settle-left { from { transform: translate(calc(var(--settle-x, 0px) - 100%), 0); } to { transform: translate(0, 0); } }
-@keyframes settle-right { from { transform: translate(calc(var(--settle-x, 0px) + 100%), 0); } to { transform: translate(0, 0); } }
-@keyframes settle-top { from { transform: translate(0, calc(var(--settle-y, 0px) - 100%)); } to { transform: translate(0, 0); } }
-@keyframes settle-bottom { from { transform: translate(0, calc(var(--settle-y, 0px) + 100%)); } to { transform: translate(0, 0); } }
+.keyboard-panel.from-left { left: calc(-100% + var(--kb-inset)); right: calc(100% + var(--kb-inset)); }
+.keyboard-panel.from-right { left: calc(100% + var(--kb-inset)); right: calc(-100% + var(--kb-inset)); }
+.keyboard-panel.from-top { top: calc(-100% + var(--kb-inset)); bottom: calc(100% + var(--kb-inset)); }
+.keyboard-panel.from-bottom { top: calc(100% + var(--kb-inset)); bottom: calc(-100% + var(--kb-inset)); }
 
 .drag-badge {
     position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
@@ -286,7 +269,6 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 }
 
 .basic-panel { height: 100%; }
-/* Phase Two widened Basic to a 5x4 pad (numeric core + science column). */
 .basic-panel .key-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .advanced-panel { height: 100%; }
 
@@ -314,6 +296,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
     cursor: default; font-size: calc(clamp(11px, 1.9vh, 15px) * var(--key-scale));
 }
 
+/* Dedicated bound-index key: matches the action keys, with the variable colour for the letter. */
+.index-key { color: var(--variable); font-family: var(--font-math); font-style: italic; font-weight: 600; }
+.index-key.is-inactive { opacity: 0.4; }
+
 @media (max-height: 560px), (orientation: landscape) and (max-height: 700px) {
     .screen { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
     .app-root { --key-gap: 4px; --pad: 8px; --radius: 10px; --kb-inset: 4px; }
@@ -328,21 +314,18 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .caret, .keyboard-panel { animation: none; }
-    .key, .cursor-key, .keyboard-panel { transition: none; }
+    .caret, .keyboard-panel, .keyboard-track { animation: none; }
+    .key, .cursor-key, .keyboard-panel, .keyboard-track { transition: none; }
 }
 
 /* Phase Two additions: structured notation, grouped-key overlays, new token classes. */
 
-/* Token colours for the new semantic classes (theme-aware custom properties). */
 .tok-constant { color: var(--accent); }
 .tok-function { color: var(--function); font-style: italic; }
 .tok-variable { color: var(--variable); font-style: italic; }
 
-/* Indivisible function / constant leaves: no per-character selection. */
 .tok { user-select: none; }
 
-/* Editable slot: a tappable region that holds a full sub-expression. */
 .math-slot {
     display: inline-flex;
     align-items: center;
@@ -356,13 +339,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
     outline-offset: 1px;
 }
 
-/* Function application: name + parenthesised argument. */
 .math-call { display: inline-flex; align-items: center; }
 
 /* Power: base with a raised exponent. The superscript is an inline-block raised with
-   vertical-align (a layout-affecting offset), so the surrounding line box grows to fit it —
-   tall exponents (fractions, nested powers, functions) allocate space instead of clipping.
-   No transform-based raise, which would escape the line box. */
+   vertical-align (a layout-affecting offset), so the surrounding line box grows to fit it. */
 .math-power { display: inline-block; }
 .math-sup {
     display: inline-block;
@@ -390,7 +370,6 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 }
 .math-bigop-body { display: inline-flex; align-items: center; }
 
-/* Derivative operator: d/dx fraction followed by the parenthesised operand. */
 .math-deriv { display: inline-flex; align-items: center; gap: 0.1em; }
 .math-diff { display: inline-flex; align-items: center; }
 
@@ -407,9 +386,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 }
 
 /* Long-press overlay. Positioned fixed in client coordinates, anchored to the button and
-   clamped to the viewport, so it is never clipped by the keyboard container. Column count is
-   set inline from the computed layout; content-box keeps the inline width equal to the track
-   total. Pointer events pass through to the surface, which drives selection. */
+   clamped to the viewport. Pointer events pass through to the surface, which drives selection. */
 .key-overlay {
     box-sizing: content-box;
     position: fixed;

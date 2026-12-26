@@ -4,7 +4,7 @@
 use crate::platform::HAS_PHYSICAL_KEYBOARD;
 use crate::settings::AppSettings;
 use calc_application::{
-    Cursor, HistoryEntry, InputBuffer, Notation, Precision, Span, editable_notation_at,
+    Cursor, HistoryEntry, IndexContext, InputBuffer, Notation, Precision, Span, editable_notation_at,
 };
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -92,17 +92,20 @@ impl SessionState {
         self.buffer.write().insert_e();
     }
 
-    /// The bound summation/product index at the caret, if the caret is inside a body.
+    /// The index context at the caret (for the dedicated Calculus index key).
     #[must_use]
-    pub fn bound_index(&self) -> Option<char> {
-        calc_application::bound_index_at(&self.text(), self.caret().offset)
+    pub fn index_context(&self) -> IndexContext {
+        (self.buffer)().index_context()
     }
 
-    /// Insert a reference to the current bound index into the body at the caret.
+    /// Insert a reference to the current bound index, or restore a deleted index slot.
     pub fn insert_bound_index(&mut self) {
-        if let Some(name) = self.bound_index() {
-            self.buffer.write().insert_template(&name.to_string());
-        }
+        self.buffer.write().insert_bound_index();
+    }
+
+    /// Change the bound index letter at the caret (scope-aware rename / restore).
+    pub fn set_index_letter(&mut self, letter: char) {
+        self.buffer.write().set_index_letter(letter);
     }
 
     pub fn backspace(&mut self) {

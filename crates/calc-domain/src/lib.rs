@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 /// A half-open byte range in the source text, always on UTF-8 character boundaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: usize,
     pub end: usize,

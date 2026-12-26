@@ -2,40 +2,41 @@ use crate::components::virtual_keyboard::basic::BasicKeys;
 use crate::components::virtual_keyboard::calculus::CalculusKeys;
 use crate::components::virtual_keyboard::cursor_bar::CursorBar;
 use crate::components::virtual_keyboard::equations::EquationsKeys;
-use crate::components::virtual_keyboard::gesture_handler::{
-    KeyboardMode, mode_for_swipe, settle_class,
-};
+use crate::components::virtual_keyboard::gesture_handler::{KeyboardMode, mode_for_swipe};
 use crate::components::virtual_keyboard::matrices::MatricesKeys;
-use crate::components::virtual_keyboard::overlay;
+use crate::components::virtual_keyboard::overlay::{self, Bounds};
 use crate::components::virtual_keyboard::shared_row::SharedRow;
-use crate::state::keyboard::ActiveOverlay;
+use crate::state::keyboard::{ActiveOverlay, OverlayPurpose};
 use crate::state::{KeyboardState, SessionState};
 use dioxus::prelude::*;
 
-/// The keyboard recognises four deliberate directional gestures and performs a single discrete
-/// mode transition; it is not a freely draggable surface. While a direction is locked the
-/// destination badge previews the target, and on commit the new panel slides in with the settle
-/// animation. The shared editing row sits outside the animated viewport, so it stays put in
-/// every mode and never duplicates during a transition.
+/// The keyboard is a physically draggable panel. While a drag is active the track translates by
+/// the actual finger displacement and the adjacent panel is revealed progressively; on release
+/// the track settles to the commit extent (then swaps mode) or back to the origin. The shared
+/// editing row sits outside the animated viewport, so it stays put in every mode.
 ///
 /// Grouped-key overlays take priority over swipe: while an overlay is open the surface routes
-/// pointer move/up to option selection instead of mode navigation, so a long-press can never
-/// trigger a mode change.
+/// pointer move/up to option selection instead of mode navigation.
 #[component]
 pub fn VirtualKeyboard() -> Element {
     let mut keyboard = use_context::<KeyboardState>();
     let mut session = use_context::<SessionState>();
     let mode = (keyboard.mode)();
-    let settle = (keyboard.settle)();
     let active_overlay = (keyboard.overlay)();
     let preview = keyboard.preview_direction();
+    let (tx, ty, animating, adjacent, adjacent_class) = keyboard.track_view();
 
-    let landing = settle.map_or("", settle_class);
     let viewport_class = if preview.is_some() {
         "keyboard-viewport is-dragging"
     } else {
         "keyboard-viewport"
     };
+    let transition = if animating {
+        " transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);"
+    } else {
+        ""
+    };
+    let track_style = format!("transform: translate({tx}px, {ty}px);{transition}");
     let badge = preview.map(|direction| {
         let destination = mode_for_swipe(direction);
         format!("{} {}", destination.glyph(), destination.label())
@@ -71,7 +72,17 @@ pub fn VirtualKeyboard() -> Element {
                     if let Some(active) = (keyboard.overlay)() {
                         if active.pointer_id == pid {
                             if let Some(index) = active.selected {
-                                session.insert_template(active.spec.options[index].template);
+                                let option = active.spec.options[index];
+                                match active.purpose {
+                                    OverlayPurpose::InsertTemplate => {
+                                        session.insert_template(option.template);
+                                    }
+                                    OverlayPurpose::IndexLetter => {
+                                        if let Some(letter) = option.template.chars().next() {
+                                            session.set_index_letter(letter);
+                                        }
+                                    }
+                                }
                             }
                             keyboard.finish_overlay();
                         }
@@ -86,11 +97,31 @@ pub fn VirtualKeyboard() -> Element {
                     keyboard.pointer_cancel();
                 },
                 div { class: "keyboard-body",
-                    div { class: "{viewport_class}",
-                        div {
-                            key: "{mode.slug()}",
-                            class: "keyboard-panel is-current {landing}",
-                            ModePanel { mode }
+                    div {
+                        class: "{viewport_class}",
+                        onmounted: move |event| {
+                            let data = event.data();
+                            spawn(async move {
+                                if let Ok(rect) = data.get_client_rect().await {
+                                    keyboard.set_panel(Bounds {
+                                        x: rect.origin.x,
+                                        y: rect.origin.y,
+                                        w: rect.size.width,
+                                        h: rect.size.height,
+                                    });
+                                }
+                            });
+                        },
+                        div { class: "keyboard-track", style: "{track_style}",
+                            div { class: "keyboard-panel is-current",
+                                ModePanel { mode }
+                            }
+                            if let Some(adjacent) = adjacent {
+                                div {
+                                    class: "keyboard-panel is-adjacent {adjacent_class.unwrap_or(\"\")}",
+                                    ModePanel { mode: adjacent }
+                                }
+                            }
                         }
                     }
                     SharedRow {}
@@ -116,9 +147,7 @@ fn ModePanel(mode: KeyboardMode) -> Element {
     }
 }
 
-/// The long-press option overlay, positioned in client coordinates with `position: fixed` so it
-/// is anchored to the button, clamped to the viewport and never clipped by the keyboard.
-/// Selection is driven by the surface pointer handlers; the cells are passive highlights.
+/// The long-press option overlay, positioned in client coordinates with `position: fixed`.
 #[component]
 fn KeyOverlay(active: ActiveOverlay) -> Element {
     let layout = active.layout;

@@ -1,7 +1,7 @@
-//! Structural guarantees for the persistent shared row and the per-mode key tables. Phase Two
-//! makes Calculus live and groups related operations behind long-press keys; these tests guard
-//! the allocation (no shared-control duplication, grouped defaults are templates, future keys
-//! stay disabled, no ordinary variable keys in Calculus) without a DOM harness.
+//! Structural guarantees for the persistent shared row and the per-mode key tables. These tests
+//! guard the allocation (no shared-control duplication, grouped defaults are templates, future
+//! keys stay disabled, no ordinary variable keys in Calculus, a dedicated index key) without a
+//! DOM harness.
 
 use super::{basic, calculus, equations, matrices, shared_row::SHARED_ROW};
 use crate::components::key_button::{KeyAction, KeyKind, KeySpec};
@@ -47,10 +47,7 @@ fn calculus_has_live_keys_and_only_clearly_later_futures() {
     for key in calculus::KEYS {
         if key.action == KeyAction::Future {
             assert!(
-                matches!(
-                    key.label,
-                    "lim" | "\u{222b}" | "\u{222c}" | "\u{222e}" | "\u{2207}"
-                ),
+                matches!(key.label, "lim" | "\u{222b}" | "\u{222c}" | "\u{222e}" | "\u{2207}"),
                 "unexpected future key {}",
                 key.label
             );
@@ -60,7 +57,7 @@ fn calculus_has_live_keys_and_only_clearly_later_futures() {
 
 #[test]
 fn calculus_has_no_ordinary_variable_keys() {
-    // Ordinary variables are not permanent Calculus keys; the index is inserted contextually.
+    // Ordinary variables are not permanent Calculus keys; the index has its own dedicated key.
     for key in calculus::KEYS {
         assert_ne!(key.kind, KeyKind::Variable, "unexpected variable key {}", key.label);
         assert!(
@@ -68,7 +65,31 @@ fn calculus_has_no_ordinary_variable_keys() {
             "ordinary variable key {} must not appear in Calculus",
             key.label
         );
+        assert!(
+            !matches!(key.action, KeyAction::InsertMath("x" | "y" | "z")),
+            "ordinary variable insertion must not appear in Calculus"
+        );
     }
+}
+
+#[test]
+fn calculus_has_exactly_one_dedicated_index_key() {
+    let count = calculus::KEYS.iter().filter(|key| key.action == KeyAction::Index).count();
+    assert_eq!(count, 1, "the bound index must have its own dedicated key");
+}
+
+#[test]
+fn index_picker_letters_are_valid_and_distinct() {
+    let letters: Vec<&str> = calculus::INDEX_GROUP.options.iter().map(|o| o.template).collect();
+    let unique: std::collections::HashSet<_> = letters.iter().collect();
+    assert_eq!(unique.len(), letters.len());
+    for letter in &letters {
+        assert_eq!(letter.len(), 1);
+        assert!(!matches!(*letter, "e" | "i" | "d"), "reserved letter {letter}");
+    }
+    assert!(letters.contains(&"k"));
+    assert!(letters.contains(&"n"));
+    assert!(letters.contains(&"j"));
 }
 
 #[test]
@@ -76,7 +97,6 @@ fn grouped_defaults_insert_templates() {
     for key in calculus::KEYS {
         if let KeyAction::Grouped(spec) = key.action {
             assert!(!spec.options.is_empty());
-            // The default (first) option is what a plain tap inserts.
             assert!(!spec.options[0].template.is_empty());
         }
     }
@@ -94,14 +114,11 @@ fn basic_gains_powers_constants_and_contextual_e() {
     assert!(templates.contains(&"^2"));
     assert!(templates.contains(&"^"));
     assert!(templates.contains(&"pi"));
-    // The `e` key is contextual (exponent marker vs Euler), not a plain InsertMath template.
     assert!(basic::KEYS.iter().any(|key| key.action == KeyAction::InsertE));
 }
 
 #[test]
 fn advanced_modes_have_disjoint_planned_labels() {
-    // The invariant that matches the design is that the *planned* (Future) keys of the advanced
-    // modes stay disjoint, so no upcoming operation is double-booked across modes.
     let modes: [&[KeySpec]; 3] = [equations::KEYS, calculus::KEYS, matrices::KEYS];
     let planned: [Vec<&str>; 3] = modes.map(|keys| {
         keys.iter()
@@ -112,10 +129,7 @@ fn advanced_modes_have_disjoint_planned_labels() {
     for (index, a) in planned.iter().enumerate() {
         for b in planned.iter().skip(index + 1) {
             for label in a {
-                assert!(
-                    !b.contains(label),
-                    "planned key appears in two advanced modes: {label}"
-                );
+                assert!(!b.contains(label), "planned key appears in two advanced modes: {label}");
             }
         }
     }

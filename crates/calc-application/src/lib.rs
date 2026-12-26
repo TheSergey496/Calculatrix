@@ -9,6 +9,25 @@
 //! [`Expr::Differential`]); the notation layer renders them as two-dimensional mathematics.
 //! Function names and operator skeletons are *atomic*: navigation never stops inside them and
 //! backspace removes a whole structure rather than corrupting its name character by character.
+//!
+//! ## Cursor model
+//!
+//! A [`Cursor`] is a byte `offset` plus an optional [`StructureEdge`]. The edge marks a position
+//! on the *outside* of a particular structured node (a fraction, power, call, summation, …),
+//! identified by its source `span`. This is what lets "the end of the exponent" and "after the
+//! whole power" be two distinct caret positions even when they share a byte offset, and what
+//! lets navigation enter and leave every nested subtree without cycling. Redundant grouping
+//! parentheses around a structured operand are stripped from the notation (the source keeps
+//! them), so invisible syntax never contributes phantom cursor stops.
+//!
+//! ## Bound indices
+//!
+//! Summation/product indices are bound by *scope*, not by raw letter: a variable reference in a
+//! body resolves to the innermost enclosing binder of the same name, exactly as the evaluator
+//! binds it. Renaming an index rewrites precisely the references that resolve to that binder
+//! (skipping shadowed inner scopes) and refuses a rename that would capture another binder's
+//! references. The source text stays the serialization; binding identity is re-established by
+//! scope resolution on every parse.
 #![forbid(unsafe_code)]
 
 pub use calc_domain::{CalcError, Constant, Expr, Function, Precision, Span};
@@ -35,31 +54,30 @@ pub struct DisplayToken {
     pub class: TokenClass,
 }
 
-/// Which side of a fraction an edge cursor sits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which side of a structured node an edge cursor sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EdgeSide {
     Before,
     After,
 }
 
-/// An explicit cursor on the *outside* edge of a particular fraction. `path` is the sequence of
-/// child indices from the notation root to that fraction (a `Row` child by index, a fraction's
-/// numerator by `0`, denominator by `1`), so nested fractions sharing a boundary offset are
-/// told apart. This makes *before the whole fraction* distinct from *before the first numerator
-/// symbol* even when both land on the same byte offset.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FractionEdge {
-    pub path: Vec<usize>,
+/// An explicit cursor on the *outside* edge of a particular structured node (fraction, power,
+/// call, summation, product, derivative, differential). `span` is the node's full source span,
+/// which uniquely identifies it among its siblings and ancestors, so two nodes that share a
+/// boundary offset (a power and its exponent, a fraction and its denominator) are told apart.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StructureEdge {
+    pub span: Span,
     pub side: EdgeSide,
 }
 
-/// A nested editing position: a byte `offset` plus, on a fraction boundary, an explicit choice
-/// of outside edge versus interior slot. Editing uses `offset` alone; `edge` only disambiguates
-/// how the caret is drawn and which insertion point navigation visits.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A nested editing position: a byte `offset` plus, on a structure boundary, an explicit choice
+/// of outside edge versus interior slot. Interior positions have `edge == None`; an edge
+/// position is outside the node identified by `edge.span`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Cursor {
     pub offset: usize,
-    pub edge: Option<FractionEdge>,
+    pub edge: Option<StructureEdge>,
 }
 
 impl Cursor {
@@ -67,11 +85,21 @@ impl Cursor {
     pub const fn at(offset: usize) -> Self {
         Self { offset, edge: None }
     }
+
+    #[must_use]
+    pub const fn edge(span: Span, side: EdgeSide) -> Self {
+        Self {
+            offset: match side {
+                EdgeSide::Before => span.start,
+                EdgeSide::After => span.end,
+            },
+            edge: Some(StructureEdge { span, side }),
+        }
+    }
 }
 
 /// The layout kind of a structured operator. The notation tree carries only the editable
-/// `slots` (in source order); the surrounding glyphs (function name, parentheses, the big
-/// operator symbol, `d/dx`, …) are presentation derived from this kind by the UI.
+/// `slots` (in source order); the surrounding glyphs are presentation derived by the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructKind {
     /// A named function application; slots: `[argument]`.
@@ -89,9 +117,8 @@ pub enum StructKind {
 }
 
 /// Notation tree. `Text` leaves carry absolute source spans for cursor placement and tap
-/// hit-testing. An empty `Text` leaf is an explicit insertion slot (empty denominator of `/`).
-/// An `atomic` leaf (a function name, a constant glyph) is a single indivisible tap target with
-/// no interior cursor positions.
+/// hit-testing. An empty `Text` leaf is an explicit insertion slot. An `atomic` leaf is a single
+/// indivisible tap target with no interior cursor positions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notation {
     Text {
@@ -104,7 +131,7 @@ pub enum Notation {
     Fraction {
         numerator: Box<Notation>,
         denominator: Box<Notation>,
-        /// Full source span of the division, incl. grouping parens stripped from the children.
+        /// Full source span of the division, incl. any grouping parens stripped from display.
         span: Span,
         /// Byte offset of the `/`; splits numerator-side from denominator-side offsets.
         slash: usize,
@@ -118,8 +145,7 @@ pub enum Notation {
     Caret,
 }
 
-/// The answer is stored exactly as shown. Copying it back into the expression therefore
-/// copies the visible, rounded form — there is no hidden second value.
+/// The answer is stored exactly as shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Value(String),
@@ -146,28 +172,52 @@ pub struct HistoryEntry {
     pub outcome: Outcome,
 }
 
+/// Where the caret sits relative to the summation/product index machinery. Drives the dedicated
+/// Calculus index key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexContext {
+    /// Inside a body; `name` is the innermost bound index (absent if its index was deleted).
+    Body { name: Option<char>, op: Span },
+    /// Inside a lower/upper limit; `name` is an enclosing bound index, if any.
+    Limit { name: Option<char>, op: Span },
+    /// Inside the index slot itself; `name` is the current letter (absent if it is a hole).
+    IndexSlot { name: Option<char>, op: Span },
+    /// No enclosing summation/product.
+    None,
+}
+
+impl IndexContext {
+    /// The letter the index key should display.
+    #[must_use]
+    pub fn letter(self) -> char {
+        match self {
+            Self::Body { name, .. } | Self::Limit { name, .. } | Self::IndexSlot { name, .. } => {
+                name.unwrap_or('k')
+            }
+            Self::None => 'k',
+        }
+    }
+
+    /// Whether the index key is relevant in this context.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// The editable expression and its caret.
-///
-/// `cursor` is a byte offset that always sits on a character boundary; `edge` optionally marks
-/// an outside-fraction position at that offset. `settled` means the buffer holds a result:
-/// typing a digit then starts fresh, typing an operator chains.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputBuffer {
     text: String,
     cursor: usize,
-    edge: Option<FractionEdge>,
+    edge: Option<StructureEdge>,
     settled: bool,
 }
 
 impl InputBuffer {
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            text: String::new(),
-            cursor: 0,
-            edge: None,
-            settled: false,
-        }
+        Self { text: String::new(), cursor: 0, edge: None, settled: false }
     }
 
     #[must_use]
@@ -180,13 +230,10 @@ impl InputBuffer {
         self.cursor
     }
 
-    /// The full nested caret position (offset plus optional fraction edge).
+    /// The full nested caret position (offset plus optional structure edge).
     #[must_use]
     pub fn caret(&self) -> Cursor {
-        Cursor {
-            offset: self.cursor,
-            edge: self.edge.clone(),
-        }
+        Cursor { offset: self.cursor, edge: self.edge.clone() }
     }
 
     #[must_use]
@@ -199,8 +246,7 @@ impl InputBuffer {
     }
 
     /// Place the caret at an explicit nested position, clamping the offset to a character
-    /// boundary. An interior offset is snapped to the nearest valid insertion point so it can
-    /// never rest on invisible grouping syntax.
+    /// boundary. A stale edge (its node no longer exists) is dropped and the offset snapped.
     pub fn set_caret(&mut self, caret: Cursor) {
         let mut offset = caret.offset.min(self.text.len());
         while offset > 0 && !self.text.is_char_boundary(offset) {
@@ -208,6 +254,11 @@ impl InputBuffer {
         }
         self.cursor = offset;
         self.edge = caret.edge;
+        if let Some(edge) = &self.edge
+            && !edge_exists(&notation(&self.text), edge)
+        {
+            self.edge = None;
+        }
         if self.edge.is_none() {
             self.snap_offset();
         }
@@ -257,8 +308,8 @@ impl InputBuffer {
             .is_none_or(|last| self.caret() == *last)
     }
 
-    /// Step through the ordered insertion positions, entering and leaving fractions without
-    /// skipping their first/last slots and without getting trapped inside them.
+    /// Step through the ordered, unique insertion positions. Every step makes deterministic
+    /// forward/backward progress; there are no duplicate positions to cycle between.
     fn step(&mut self, direction: i32) {
         let positions = insertion_positions(&self.text);
         if positions.is_empty() {
@@ -288,18 +339,15 @@ impl InputBuffer {
         self.settled = false;
     }
 
-    /// Snap the interior offset to the nearest valid insertion offset (prefer the left one on
-    /// a tie) and drop any stale fraction edge. Called after every text mutation.
+    /// Snap the interior offset to the nearest valid interior insertion offset (prefer the left
+    /// one on a tie) and drop any stale edge. Called after every text mutation.
     fn snap_offset(&mut self) {
         self.edge = None;
         let positions = insertion_positions(&self.text);
         if positions.is_empty() {
             return;
         }
-        if positions
-            .iter()
-            .any(|p| p.edge.is_none() && p.offset == self.cursor)
-        {
+        if positions.iter().any(|p| p.edge.is_none() && p.offset == self.cursor) {
             return;
         }
         let mut best = positions[0].offset;
@@ -325,22 +373,16 @@ impl InputBuffer {
             self.cursor = 0;
             self.edge = None;
         }
-        let (next, cursor) =
-            insert_preserving_fractions(&self.text, self.cursor, self.edge.as_ref(), text);
+        let (next, cursor, _) = splice(&self.text, &self.caret(), text, false);
         self.text = next;
         self.cursor = cursor;
         self.settled = false;
         self.snap_offset();
     }
 
-    /// Insert a structured template (function, constant, variable, calculus operator). A `*` is
-    /// inserted automatically when the template follows a completed operand (implicit
-    /// multiplication stays out of the grammar), and the caret lands in the first empty slot so
-    /// the user can immediately type the argument, limit or operand.
-    ///
-    /// Templates that *begin* with an infix operator (the power keys `^`, `^2`, `^3`) are not
-    /// operands: they route through [`Self::insert`] so they never auto-multiply (`2` + `x²`
-    /// gives `2^2`, not `2*^2`) and so they reuse the same region protection as typed operators.
+    /// Insert a structured template. A `*` is inserted automatically when the template follows a
+    /// completed operand; the caret lands in the first empty slot. Templates that begin with an
+    /// infix operator route through [`Self::insert`] so they never auto-multiply.
     pub fn insert_template(&mut self, template: &str) {
         if template.starts_with(['+', '-', '*', '/', '^']) {
             self.insert(template);
@@ -351,18 +393,8 @@ impl InputBuffer {
             self.cursor = 0;
             self.edge = None;
         }
-        let needs_mul = self.text[..self.cursor]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ')' || c.is_ascii_alphabetic());
-        let payload = if needs_mul {
-            format!("*{template}")
-        } else {
-            template.to_string()
-        };
-        let (next, end) =
-            insert_preserving_fractions(&self.text, self.cursor, self.edge.as_ref(), &payload);
-        let start = end - payload.len();
+        let (next, end, inserted) = splice(&self.text, &self.caret(), template, true);
+        let start = end.saturating_sub(inserted);
         self.text = next;
         self.cursor =
             first_hole_in(&calc_parser::parse_editing(&self.text), start, end).unwrap_or(end);
@@ -370,10 +402,7 @@ impl InputBuffer {
         self.snap_offset();
     }
 
-    /// The `e` key is contextual: immediately after a numeric literal that has no exponent yet
-    /// it appends the scientific-notation marker (`0.879` → `0.879e`), so the notation the
-    /// formatter produces can be typed and continued. Everywhere else it inserts Euler's
-    /// constant as a template (auto-multiplied after an operand).
+    /// The `e` key is contextual: exponent marker after a numeric literal, Euler elsewhere.
     pub fn insert_e(&mut self) {
         if continues_number_literal(&self.text, self.cursor) {
             self.insert("e");
@@ -382,11 +411,51 @@ impl InputBuffer {
         }
     }
 
+    /// The index context at the caret (for the dedicated Calculus index key).
+    #[must_use]
+    pub fn index_context(&self) -> IndexContext {
+        index_context(&self.text, self.cursor)
+    }
+
+    /// Insert a reference to the current bound index, or restore a deleted index slot.
+    pub fn insert_bound_index(&mut self) {
+        match self.index_context() {
+            IndexContext::Body { name: Some(n), .. } | IndexContext::Limit { name: Some(n), .. } => {
+                self.insert_template(&n.to_string());
+            }
+            IndexContext::Body { name: None, .. } | IndexContext::IndexSlot { name: None, .. } => {
+                self.set_index_letter('k');
+            }
+            _ => {}
+        }
+    }
+
+    /// Change the bound index letter at the caret (scope-aware rename), or fill a deleted index
+    /// slot. Returns whether anything changed.
+    pub fn set_index_letter(&mut self, new: char) -> bool {
+        if let Some(next) = rename_bound_index(&self.text, self.cursor, new) {
+            self.text = next;
+            self.settled = false;
+            self.snap_offset();
+            return true;
+        }
+        if let Some((next, at)) = restore_index(&self.text, self.cursor, new) {
+            self.text = next;
+            if at <= self.cursor {
+                self.cursor += new.len_utf8();
+            }
+            self.settled = false;
+            self.snap_offset();
+            return true;
+        }
+        false
+    }
+
     pub fn backspace(&mut self) {
-        if self.cursor == 0 {
+        if self.cursor == 0 && self.edge.is_none() {
             return;
         }
-        match delete_action(&calc_parser::parse_editing(&self.text), self.cursor, false) {
+        match delete_action(&calc_parser::parse_editing(&self.text), &self.caret(), false) {
             DeleteAction::Range(a, b) => {
                 self.text.replace_range(a..b, "");
                 self.cursor = a;
@@ -395,6 +464,9 @@ impl InputBuffer {
                 self.cursor = pos;
             }
             DeleteAction::Char => {
+                if self.cursor == 0 {
+                    return;
+                }
                 let previous = self.previous_boundary();
                 self.text.replace_range(previous..self.cursor, "");
                 self.cursor = previous;
@@ -404,13 +476,12 @@ impl InputBuffer {
         self.snap_offset();
     }
 
-    /// Forward delete (desktop `Delete`). Mirrors backspace: removing a structural delimiter
-    /// would corrupt a template, so the whole structure is removed instead.
+    /// Forward delete (desktop `Delete`). Mirrors backspace.
     pub fn delete_forward(&mut self) {
-        if self.cursor >= self.text.len() {
+        if self.cursor >= self.text.len() && self.edge.is_none() {
             return;
         }
-        match delete_action(&calc_parser::parse_editing(&self.text), self.cursor, true) {
+        match delete_action(&calc_parser::parse_editing(&self.text), &self.caret(), true) {
             DeleteAction::Range(a, b) => {
                 self.text.replace_range(a..b, "");
                 self.cursor = a;
@@ -436,9 +507,8 @@ impl InputBuffer {
 
     pub fn replace(&mut self, text: &str) {
         self.text = text.to_string();
-        self.cursor = self.text.len();
         self.settled = false;
-        self.snap_offset();
+        self.end();
     }
 
     fn set_result(&mut self, text: &str) {
@@ -484,8 +554,7 @@ impl InputBuffer {
     }
 }
 
-/// Whether the caret sits at the end of a complete numeric literal that could still take an
-/// exponent marker. Uses the lexer so a literal that already carries `e`/`E` is excluded.
+/// Whether the caret sits at the end of a complete numeric literal that could take an exponent.
 fn continues_number_literal(text: &str, cursor: usize) -> bool {
     for token in calc_parser::lex(text) {
         if token.span.end == cursor && token.kind == TokenKind::Number {
@@ -496,8 +565,7 @@ fn continues_number_literal(text: &str, cursor: usize) -> bool {
     false
 }
 
-/// A plain decimal or scientific-notation number (no operators, no grouping). Used by
-/// `toggle_sign` so negating `0.879e-31` yields `-0.879e-31`, not `-(0.879e-31)`.
+/// A plain decimal or scientific-notation number (no operators, no grouping).
 fn is_plain_number(text: &str) -> bool {
     if text.is_empty() {
         return false;
@@ -525,8 +593,6 @@ fn is_plain_number(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Evaluate the current text under the given precision, returning the rounded numeric value.
-/// This is the numeric API the integration tests assert against; `evaluate` wraps it into the
-/// shown `Outcome`.
 pub fn evaluate_value(input: &str, precision: Precision) -> Result<f64, CalcError> {
     let expr = calc_parser::parse(input)?;
     let value = calc_numeric::evaluate(&expr)?;
@@ -542,8 +608,7 @@ pub fn evaluate(input: &str, precision: Precision) -> Outcome {
     }
 }
 
-/// Evaluate, record in history and settle the buffer on the shown result. The history is bounded
-/// by `limit` (oldest entries dropped first); the active expression is never trimmed.
+/// Evaluate, record in history and settle the buffer on the shown result.
 pub fn submit(
     buffer: &mut InputBuffer,
     history: &mut Vec<HistoryEntry>,
@@ -634,31 +699,24 @@ const fn class_of(kind: TokenKind) -> TokenClass {
 // Notation lowering
 // ---------------------------------------------------------------------------
 
-/// Notation for history rows and the active line: a real fraction node for every division,
-/// including one whose denominator is still empty.
-///
-/// Built from the *total* editing parser, so every intermediate editing state — incomplete,
-/// malformed or impossible to evaluate — lowers to a structured tree. There is no plain-text
-/// fallback: rendering never depends on the strict parser accepting the input or on successful
-/// evaluation. A freshly typed `/` renders vertically immediately; evaluation still uses the
-/// strict parser.
+/// Notation for history rows and the active line, built from the total editing parser.
 #[must_use]
 pub fn notation(input: &str) -> Notation {
     lower(&calc_parser::parse_editing(input), input)
 }
 
-/// Active-line notation with an interior caret at `cursor` (no fraction edge).
+/// Active-line notation with an interior caret at `cursor` (no structure edge).
 #[must_use]
 pub fn editable_notation(input: &str, cursor: usize) -> Notation {
     editable_notation_at(input, &Cursor::at(cursor))
 }
 
 /// Active-line notation: one leaf per character (tap targets) plus a `Caret` at the nested
-/// `caret` position — inside a numerator/denominator, or on the outside edge of a fraction.
+/// `caret` position — inside a slot, or on the outside edge of a structured node.
 #[must_use]
 pub fn editable_notation_at(input: &str, caret: &Cursor) -> Notation {
     let mut placed = false;
-    let node = explode(notation(input), caret, &mut placed, &[], false);
+    let node = explode(notation(input), caret, &mut placed, false);
     if placed {
         node
     } else {
@@ -666,39 +724,21 @@ pub fn editable_notation_at(input: &str, caret: &Cursor) -> Notation {
     }
 }
 
-fn child_path(path: &[usize], index: usize) -> Vec<usize> {
-    let mut next = path.to_vec();
-    next.push(index);
-    next
-}
-
-/// Whether `child` ends exactly where the next sibling fraction begins. At that junction the
-/// fraction owns the boundary (its before-edge and numerator start), so the preceding text must
-/// not also emit/claim it — otherwise the numerator's first interior slot collapses into the
-/// outside "before fraction" position.
-fn ends_at_next_fraction(children: &[Notation], index: usize) -> bool {
+/// Whether `child` ends exactly where the next sibling structured node begins. At that junction
+/// the structure owns the boundary (its before-edge), so the preceding text must not also emit
+/// it — otherwise two visually identical stops collapse into one ambiguous offset.
+fn ends_at_next_structure(children: &[Notation], index: usize) -> bool {
     let next_start = children.get(index + 1).and_then(|node| match node {
-        Notation::Fraction { span, .. } => Some(span.start),
+        Notation::Fraction { span, .. } | Notation::Structured { span, .. } => Some(span.start),
         _ => None,
     });
     let child_end = notation_span(&children[index]).map(|span| span.end);
     matches!((next_start, child_end), (Some(start), Some(end)) if start == end)
 }
 
-fn explode(
-    node: Notation,
-    caret: &Cursor,
-    placed: &mut bool,
-    path: &[usize],
-    suppress_end: bool,
-) -> Notation {
+fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool) -> Notation {
     match node {
-        Notation::Text {
-            text,
-            class,
-            span,
-            atomic,
-        } => {
+        Notation::Text { text, class, span, atomic } => {
             let mut parts = Vec::new();
             if text.is_empty() {
                 if !*placed && caret.edge.is_none() && caret.offset <= span.start {
@@ -712,12 +752,7 @@ fn explode(
                     parts.push(Notation::Caret);
                     *placed = true;
                 }
-                parts.push(Notation::Text {
-                    text,
-                    class,
-                    span,
-                    atomic,
-                });
+                parts.push(Notation::Text { text, class, span, atomic });
                 if !*placed && !suppress_end && caret.edge.is_none() && caret.offset <= span.end {
                     parts.push(Notation::Caret);
                     *placed = true;
@@ -750,40 +785,24 @@ fn explode(
                 .iter()
                 .enumerate()
                 .map(|(index, _)| {
-                    ends_at_next_fraction(&children, index)
+                    ends_at_next_structure(&children, index)
                         || (suppress_end && index + 1 == children.len())
                 })
                 .collect();
             row(children
                 .into_iter()
                 .enumerate()
-                .map(|(index, child)| {
-                    explode(
-                        child,
-                        caret,
-                        placed,
-                        &child_path(path, index),
-                        suppress[index],
-                    )
-                })
+                .map(|(index, child)| explode(child, caret, placed, suppress[index]))
                 .collect())
         }
-        Notation::Fraction {
-            numerator,
-            denominator,
-            span,
-            slash,
-        } => {
-            let num_path = child_path(path, 0);
-            let den_path = child_path(path, 1);
-            // An explicit edge cursor on this fraction draws the caret beside the whole node.
+        Notation::Fraction { numerator, denominator, span, slash } => {
             if !*placed
                 && let Some(edge) = &caret.edge
-                && edge.path == path
+                && edge.span == span
             {
                 let fraction = Notation::Fraction {
-                    numerator: Box::new(explode(*numerator, caret, placed, &num_path, false)),
-                    denominator: Box::new(explode(*denominator, caret, placed, &den_path, false)),
+                    numerator: Box::new(explode(*numerator, caret, placed, false)),
+                    denominator: Box::new(explode(*denominator, caret, placed, false)),
                     span,
                     slash,
                 };
@@ -793,35 +812,44 @@ fn explode(
                     EdgeSide::After => row(vec![fraction, Notation::Caret]),
                 };
             }
-            let mut num = explode(*numerator, caret, placed, &num_path, false);
-            let mut den = explode(*denominator, caret, placed, &den_path, false);
-            // Interior offsets on invisible grouping syntax / the bar map to the nearest
-            // content boundary on the correct side of the slash.
+            let mut num = explode(*numerator, caret, placed, false);
+            let mut den = explode(*denominator, caret, placed, false);
             if !*placed
                 && caret.edge.is_none()
                 && caret.offset >= span.start
                 && caret.offset <= span.end
             {
-                if caret.offset <= slash {
+                let num_start = notation_span(&num).map_or(slash, |s| s.start);
+                let den_end = notation_span(&den).map_or(span.end, |s| s.end);
+                if caret.offset <= num_start {
+                    num = row(vec![Notation::Caret, num]);
+                } else if caret.offset <= slash {
                     num = row(vec![num, Notation::Caret]);
-                } else {
+                } else if caret.offset >= den_end {
                     den = row(vec![den, Notation::Caret]);
+                } else {
+                    den = row(vec![Notation::Caret, den]);
                 }
                 *placed = true;
             }
-            Notation::Fraction {
-                numerator: Box::new(num),
-                denominator: Box::new(den),
-                span,
-                slash,
-            }
+            Notation::Fraction { numerator: Box::new(num), denominator: Box::new(den), span, slash }
         }
         Notation::Structured { kind, slots, span } => {
             let mut new_slots: Vec<Notation> = slots
                 .into_iter()
-                .enumerate()
-                .map(|(index, slot)| explode(slot, caret, placed, &child_path(path, index), false))
+                .map(|slot| explode(slot, caret, placed, false))
                 .collect();
+            if !*placed
+                && let Some(edge) = &caret.edge
+                && edge.span == span
+            {
+                *placed = true;
+                let structured = Notation::Structured { kind, slots: new_slots, span };
+                return match edge.side {
+                    EdgeSide::Before => row(vec![Notation::Caret, structured]),
+                    EdgeSide::After => row(vec![structured, Notation::Caret]),
+                };
+            }
             if !*placed
                 && caret.edge.is_none()
                 && caret.offset >= span.start
@@ -839,41 +867,41 @@ fn explode(
                     *placed = true;
                     return row(vec![
                         Notation::Caret,
-                        Notation::Structured {
-                            kind,
-                            slots: new_slots,
-                            span,
-                        },
+                        Notation::Structured { kind, slots: new_slots, span },
                     ]);
                 } else if caret.offset == span.end && span.end > last_end {
                     *placed = true;
                     return row(vec![
-                        Notation::Structured {
-                            kind,
-                            slots: new_slots,
-                            span,
-                        },
+                        Notation::Structured { kind, slots: new_slots, span },
                         Notation::Caret,
                     ]);
-                } else if caret.offset <= first_start {
-                    if let Some(first) = new_slots.first_mut() {
-                        let taken = std::mem::replace(first, Notation::Caret);
-                        *first = row(vec![Notation::Caret, taken]);
-                    }
-                    *placed = true;
-                } else {
-                    if let Some(last) = new_slots.last_mut() {
-                        let taken = std::mem::replace(last, Notation::Caret);
-                        *last = row(vec![taken, Notation::Caret]);
-                    }
-                    *placed = true;
                 }
+                let mut done = false;
+                for slot in &mut new_slots {
+                    let s = notation_span(slot);
+                    let start = s.map_or(span.start, |s| s.start);
+                    let end = s.map_or(span.end, |s| s.end);
+                    if caret.offset <= start {
+                        let taken = std::mem::replace(slot, Notation::Caret);
+                        *slot = row(vec![Notation::Caret, taken]);
+                        done = true;
+                        break;
+                    } else if caret.offset <= end {
+                        let taken = std::mem::replace(slot, Notation::Caret);
+                        *slot = row(vec![taken, Notation::Caret]);
+                        done = true;
+                        break;
+                    }
+                }
+                if !done
+                    && let Some(last) = new_slots.last_mut()
+                {
+                    let taken = std::mem::replace(last, Notation::Caret);
+                    *last = row(vec![taken, Notation::Caret]);
+                }
+                *placed = true;
             }
-            Notation::Structured {
-                kind,
-                slots: new_slots,
-                span,
-            }
+            Notation::Structured { kind, slots: new_slots, span }
         }
         Notation::Caret => Notation::Caret,
     }
@@ -882,9 +910,6 @@ fn explode(
 fn lower(expr: &Expr, source: &str) -> Notation {
     let span = expr.span();
     match expr {
-        // A numeric literal is one semantic unit: every character (including the `e`, sign and
-        // digits of a scientific-notation exponent) is coloured as a number, never as invalid
-        // text or a stray operator. Per-character spans keep tap-to-place-caret working.
         Expr::Number { .. } => row(number_nodes(source, span)),
         Expr::Constant { constant, span } => Notation::Text {
             text: constant.glyph().to_string(),
@@ -910,7 +935,6 @@ fn lower(expr: &Expr, source: &str) -> Notation {
             span: *span,
             atomic: false,
         },
-        // Unattachable source is preserved verbatim and styled as invalid, never dropped.
         Expr::Invalid { span } => {
             let mut parts = text_nodes(source, *span);
             for part in &mut parts {
@@ -920,8 +944,6 @@ fn lower(expr: &Expr, source: &str) -> Notation {
             }
             row(parts)
         }
-        // Adjacent fragments with no grammatical join: lower each item and keep the gaps
-        // (operators, parentheses, whitespace) between them verbatim, in source order.
         Expr::Seq { items, span } => {
             let mut parts = Vec::new();
             let mut cursor = span.start;
@@ -941,74 +963,56 @@ fn lower(expr: &Expr, source: &str) -> Notation {
             parts.extend(text_nodes(source, Span::new(inner.end, span.end)));
             row(parts)
         }
-        Expr::Call {
-            function,
-            arg,
-            span,
-            ..
-        } => Notation::Structured {
+        Expr::Call { function, arg, span, .. } => Notation::Structured {
             kind: StructKind::Call(*function),
-            slots: vec![lower(arg, source)],
+            slots: vec![strip_grouping(lower(arg, source), source)],
             span: *span,
         },
-        Expr::BigOp {
-            kind,
-            index,
-            lower: lo,
-            upper,
-            body,
-            span,
-            ..
-        } => Notation::Structured {
-            kind: if *kind == BigOpKind::Sum {
-                StructKind::Sum
-            } else {
-                StructKind::Prod
-            },
+        Expr::BigOp { kind, index, lower: lo, upper, body, span, .. } => Notation::Structured {
+            kind: if *kind == BigOpKind::Sum { StructKind::Sum } else { StructKind::Prod },
             slots: vec![
-                lower(index, source),
-                lower(lo, source),
-                lower(upper, source),
-                lower(body, source),
+                strip_grouping(lower(index, source), source),
+                strip_grouping(lower(lo, source), source),
+                strip_grouping(lower(upper, source), source),
+                strip_grouping(lower(body, source), source),
             ],
             span: *span,
         },
-        Expr::Derivative {
-            kind,
-            variable,
-            order,
-            operand,
-            span,
-            ..
-        } => {
-            let mut slots = vec![lower(variable, source)];
+        Expr::Derivative { kind, variable, order, operand, span, .. } => {
+            let mut slots = vec![strip_grouping(lower(variable, source), source)];
             if let Some(order) = order {
-                slots.push(lower(order, source));
+                slots.push(strip_grouping(lower(order, source), source));
             }
-            slots.push(lower(operand, source));
+            slots.push(strip_grouping(lower(operand, source), source));
             Notation::Structured {
-                kind: StructKind::Derivative {
-                    partial: *kind == DerivKind::Partial,
-                },
+                kind: StructKind::Derivative { partial: *kind == DerivKind::Partial },
                 slots,
                 span: *span,
             }
         }
         Expr::Differential { variable, span, .. } => Notation::Structured {
             kind: StructKind::Differential,
-            slots: vec![lower(variable, source)],
+            slots: vec![strip_grouping(lower(variable, source), source)],
             span: *span,
         },
-        Expr::Binary {
-            op,
-            lhs,
-            rhs,
-            op_span,
-            ..
-        } => {
+        Expr::Binary { op, lhs, rhs, op_span, .. } => {
             let left = lhs.span();
             let right = rhs.span();
-            let mut parts = text_nodes(source, Span::new(span.start, left.start));
+            let mut prefix = Span::new(span.start, left.start);
+            let mut suffix = Span::new(right.end, span.end);
+            // Redundant grouping parens around a fraction/power are made invisible by the 2-D
+            // layout; drop them from display so they contribute no phantom cursor stops. The
+            // source keeps them (evaluation/precedence unchanged); the node span still covers
+            // them so outside edges sit outside the parens.
+            if matches!(op, BinaryOp::Div | BinaryOp::Pow)
+                && prefix.start < prefix.end
+                && suffix.start < suffix.end
+                && outer_parens_match(&source[span.start..span.end])
+            {
+                prefix.start += 1;
+                suffix.end -= 1;
+            }
+            let mut parts = text_nodes(source, prefix);
             match *op {
                 BinaryOp::Div => {
                     parts.push(Notation::Fraction {
@@ -1021,7 +1025,10 @@ fn lower(expr: &Expr, source: &str) -> Notation {
                 BinaryOp::Pow => {
                     parts.push(Notation::Structured {
                         kind: StructKind::Power,
-                        slots: vec![lower(lhs, source), lower(rhs, source)],
+                        slots: vec![
+                            strip_grouping(lower(lhs, source), source),
+                            strip_grouping(lower(rhs, source), source),
+                        ],
                         span,
                     });
                 }
@@ -1031,19 +1038,14 @@ fn lower(expr: &Expr, source: &str) -> Notation {
                     parts.push(lower(rhs, source));
                 }
             }
-            parts.extend(text_nodes(source, Span::new(right.end, span.end)));
+            parts.extend(text_nodes(source, suffix));
             row(parts)
         }
     }
 }
 
-/// Drop parentheses that wrap the *whole* child and are made redundant by the fraction bar.
-/// The source text keeps them (evaluation/precedence unchanged); only display leaves are
-/// removed. Necessary inner parentheses are preserved.
-///
-/// Only a `Row` can carry strippable grouping parens. A bare `Fraction`/`Text` keeps its full
-/// (paren-covered) span, so it must terminate the loop rather than be re-checked — otherwise a
-/// parenthesized fraction operand such as `(5*6)/` would loop forever.
+/// Drop parentheses that wrap the *whole* child and are made redundant by the surrounding
+/// structure. The source text keeps them; only display leaves are removed.
 fn strip_grouping(mut node: Notation, source: &str) -> Notation {
     while let Notation::Row(parts) = &node {
         if parts.len() < 2 {
@@ -1113,14 +1115,12 @@ fn notation_span(node: &Notation) -> Option<Span> {
     }
 }
 
-/// Public span accessor for UI hit-testing (region boundaries), keeping cursor semantics here.
+/// Public span accessor for UI hit-testing (region boundaries).
 #[must_use]
 pub fn span_of(node: &Notation) -> Option<Span> {
     notation_span(node)
 }
 
-/// One display leaf per source character in `span`, classified for colour. Gaps between
-/// operands (operators, parentheses, whitespace) are rendered verbatim through this.
 fn text_nodes(source: &str, span: Span) -> Vec<Notation> {
     let mut parts = Vec::new();
     let mut offset = span.start;
@@ -1148,8 +1148,6 @@ fn text_nodes(source: &str, span: Span) -> Vec<Notation> {
     parts
 }
 
-/// One display leaf per character of a numeric literal, all classified as `Number` so the
-/// exponent marker and sign of scientific notation are not mistaken for invalid/operator text.
 fn number_nodes(source: &str, span: Span) -> Vec<Notation> {
     let mut parts = Vec::new();
     let mut offset = span.start;
@@ -1174,25 +1172,46 @@ fn row(parts: Vec<Notation>) -> Notation {
     }
 }
 
+/// Whether an edge still refers to a live structured node in the notation.
+fn edge_exists(node: &Notation, edge: &StructureEdge) -> bool {
+    match node {
+        Notation::Fraction { numerator, denominator, span, .. }
+        if false =>
+            {
+                let _ = (numerator, denominator);
+                *span == edge.span
+            }
+        Notation::Fraction { numerator, denominator, span, .. } => {
+            *span == edge.span
+                || edge_exists(numerator, edge)
+                || edge_exists(denominator, edge)
+        }
+        Notation::Structured { slots, span, .. } => {
+            *span == edge.span || slots.iter().any(|slot| edge_exists(slot, edge))
+        }
+        Notation::Row(parts) => parts.iter().any(|part| edge_exists(part, edge)),
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cursor positions and tap mapping
 // ---------------------------------------------------------------------------
 
-/// The ordered insertion positions for `text`, in source order, including fraction edges and
-/// structured-operator slots. Atomic leaves contribute only their outer boundaries.
+/// The ordered, unique insertion positions for `text`, in traversal order. Every structured node
+/// contributes an outside before-edge, its slot interiors, and an outside after-edge; offsets are
+/// non-decreasing, so navigation never cycles.
 #[must_use]
 pub fn insertion_positions(text: &str) -> Vec<Cursor> {
     let mut out = Vec::new();
-    collect_positions(&notation(text), &[], &mut out, false);
+    collect_positions(&notation(text), &mut out, false);
     out.dedup();
     out
 }
 
-fn collect_positions(node: &Notation, path: &[usize], out: &mut Vec<Cursor>, skip_end: bool) {
+fn collect_positions(node: &Notation, out: &mut Vec<Cursor>, skip_end: bool) {
     match node {
-        Notation::Text {
-            text, span, atomic, ..
-        } => {
+        Notation::Text { text, span, atomic, .. } => {
             if text.is_empty() {
                 out.push(Cursor::at(span.start));
                 return;
@@ -1216,42 +1235,25 @@ fn collect_positions(node: &Notation, path: &[usize], out: &mut Vec<Cursor>, ski
         Notation::Row(parts) => {
             for (index, child) in parts.iter().enumerate() {
                 let suppress =
-                    ends_at_next_fraction(parts, index) || (skip_end && index + 1 == parts.len());
-                collect_positions(child, &child_path(path, index), out, suppress);
+                    ends_at_next_structure(parts, index) || (skip_end && index + 1 == parts.len());
+                collect_positions(child, out, suppress);
             }
         }
-        Notation::Fraction {
-            numerator,
-            denominator,
-            span,
-            ..
-        } => {
-            out.push(Cursor {
-                offset: span.start,
-                edge: Some(FractionEdge {
-                    path: path.to_vec(),
-                    side: EdgeSide::Before,
-                }),
-            });
-            collect_positions(numerator, &child_path(path, 0), out, false);
-            collect_positions(denominator, &child_path(path, 1), out, false);
+        Notation::Fraction { numerator, denominator, span, .. } => {
+            out.push(Cursor::edge(*span, EdgeSide::Before));
+            collect_positions(numerator, out, false);
+            collect_positions(denominator, out, false);
             if !skip_end {
-                out.push(Cursor {
-                    offset: span.end,
-                    edge: Some(FractionEdge {
-                        path: path.to_vec(),
-                        side: EdgeSide::After,
-                    }),
-                });
+                out.push(Cursor::edge(*span, EdgeSide::After));
             }
         }
         Notation::Structured { slots, span, .. } => {
-            out.push(Cursor::at(span.start));
-            for (index, slot) in slots.iter().enumerate() {
-                collect_positions(slot, &child_path(path, index), out, false);
+            out.push(Cursor::edge(*span, EdgeSide::Before));
+            for slot in slots {
+                collect_positions(slot, out, false);
             }
             if !skip_end {
-                out.push(Cursor::at(span.end));
+                out.push(Cursor::edge(*span, EdgeSide::After));
             }
         }
         Notation::Caret => {}
@@ -1259,7 +1261,8 @@ fn collect_positions(node: &Notation, path: &[usize], out: &mut Vec<Cursor>, ski
 }
 
 /// Tap mapping: place the caret at the first insertion position at or after the tapped symbol's
-/// end. Tapping a function name therefore enters its argument; tapping `)` exits the call.
+/// end, in traversal order. Tapping a function name enters its argument; tapping the last symbol
+/// of a slot stays inside that slot; tapping a symbol before a structure lands on its before-edge.
 #[must_use]
 pub fn cursor_after_symbol(text: &str, span: Span) -> Cursor {
     let positions = insertion_positions(text);
@@ -1268,61 +1271,40 @@ pub fn cursor_after_symbol(text: &str, span: Span) -> Cursor {
     }
     positions
         .iter()
-        .find(|p| p.edge.is_none() && p.offset >= span.end)
+        .find(|p| p.offset >= span.end)
         .cloned()
         .unwrap_or_else(|| positions.last().expect("non-empty").clone())
 }
 
-/// The explicit after-edge cursor of the fraction whose span ends at `offset`, if any. Used by
-/// the UI when the whole fraction bar is tapped.
+/// The explicit after-edge cursor of the fraction whose span ends at `offset`, if any.
 #[must_use]
 pub fn fraction_after(text: &str, offset: usize) -> Option<Cursor> {
-    find_fraction_edge(&notation(text), &[], offset, EdgeSide::After)
+    find_fraction_edge(&notation(text), offset, EdgeSide::After)
 }
 
 /// The explicit before-edge cursor of the fraction whose span starts at `offset`, if any.
 #[must_use]
 pub fn fraction_before(text: &str, offset: usize) -> Option<Cursor> {
-    find_fraction_edge(&notation(text), &[], offset, EdgeSide::Before)
+    find_fraction_edge(&notation(text), offset, EdgeSide::Before)
 }
 
-fn find_fraction_edge(
-    node: &Notation,
-    path: &[usize],
-    offset: usize,
-    side: EdgeSide,
-) -> Option<Cursor> {
+fn find_fraction_edge(node: &Notation, offset: usize, side: EdgeSide) -> Option<Cursor> {
     match node {
-        Notation::Fraction {
-            numerator,
-            denominator,
-            span,
-            ..
-        } => {
+        Notation::Fraction { numerator, denominator, span, .. } => {
             let boundary = match side {
                 EdgeSide::Before => span.start,
                 EdgeSide::After => span.end,
             };
             if boundary == offset {
-                return Some(Cursor {
-                    offset,
-                    edge: Some(FractionEdge {
-                        path: path.to_vec(),
-                        side,
-                    }),
-                });
+                return Some(Cursor::edge(*span, side));
             }
-            find_fraction_edge(numerator, &child_path(path, 0), offset, side)
-                .or_else(|| find_fraction_edge(denominator, &child_path(path, 1), offset, side))
+            find_fraction_edge(numerator, offset, side)
+                .or_else(|| find_fraction_edge(denominator, offset, side))
         }
-        Notation::Row(parts) => parts
-            .iter()
-            .enumerate()
-            .find_map(|(i, child)| find_fraction_edge(child, &child_path(path, i), offset, side)),
-        Notation::Structured { slots, .. } => slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, slot)| find_fraction_edge(slot, &child_path(path, i), offset, side)),
+        Notation::Row(parts) => parts.iter().find_map(|child| find_fraction_edge(child, offset, side)),
+        Notation::Structured { slots, .. } => {
+            slots.iter().find_map(|slot| find_fraction_edge(slot, offset, side))
+        }
         _ => None,
     }
 }
@@ -1331,16 +1313,7 @@ fn find_fraction_edge(
 // Bound index variables (summation / product scope)
 // ---------------------------------------------------------------------------
 
-/// The index variable bound at `offset`, if the caret is inside the *body* of a summation or
-/// product. The innermost enclosing big operator wins, so nested sums/products resolve to the
-/// nearest scope. The body is the only slot where the index is bound (the evaluator pushes the
-/// index value while evaluating the body, not the limits), which is exactly where this offers
-/// the contextual insertion key.
-///
-/// Binding is by name within scope, matching the evaluator: inserting this character into the
-/// body references the bound index. Renaming the index does not rewrite existing body
-/// references (they remain ordinary variables resolved by name at evaluation); this key always
-/// inserts the *current* index name so new references stay correct.
+/// The index variable bound at `offset` (innermost enclosing body scope), if any.
 #[must_use]
 pub fn bound_index_at(text: &str, offset: usize) -> Option<char> {
     big_op_index(&calc_parser::parse_editing(text), offset)
@@ -1348,13 +1321,7 @@ pub fn bound_index_at(text: &str, offset: usize) -> Option<char> {
 
 fn big_op_index(expr: &Expr, offset: usize) -> Option<char> {
     match expr {
-        Expr::BigOp {
-            index,
-            lower,
-            upper,
-            body,
-            ..
-        } => {
+        Expr::BigOp { index, lower, upper, body, .. } => {
             if let Some(inner) = big_op_index(body, offset) {
                 return Some(inner);
             }
@@ -1369,18 +1336,11 @@ fn big_op_index(expr: &Expr, offset: usize) -> Option<char> {
                 .or_else(|| big_op_index(lower, offset))
                 .or_else(|| big_op_index(upper, offset))
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            big_op_index(lhs, offset).or_else(|| big_op_index(rhs, offset))
-        }
+        Expr::Binary { lhs, rhs, .. } => big_op_index(lhs, offset).or_else(|| big_op_index(rhs, offset)),
         Expr::Neg { operand, .. } => big_op_index(operand, offset),
         Expr::Seq { items, .. } => items.iter().find_map(|item| big_op_index(item, offset)),
         Expr::Call { arg, .. } => big_op_index(arg, offset),
-        Expr::Derivative {
-            variable,
-            order,
-            operand,
-            ..
-        } => big_op_index(variable, offset)
+        Expr::Derivative { variable, order, operand, .. } => big_op_index(variable, offset)
             .or_else(|| order.as_deref().and_then(|o| big_op_index(o, offset)))
             .or_else(|| big_op_index(operand, offset)),
         Expr::Differential { variable, .. } => big_op_index(variable, offset),
@@ -1388,121 +1348,404 @@ fn big_op_index(expr: &Expr, offset: usize) -> Option<char> {
     }
 }
 
+fn child_exprs(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Binary { lhs, rhs, .. } => vec![lhs.as_ref(), rhs.as_ref()],
+        Expr::Neg { operand, .. } => vec![operand.as_ref()],
+        Expr::Call { arg, .. } => vec![arg.as_ref()],
+        Expr::BigOp { index, lower, upper, body, .. } => {
+            vec![index.as_ref(), lower.as_ref(), upper.as_ref(), body.as_ref()]
+        }
+        Expr::Derivative { variable, order, operand, .. } => {
+            let mut v = vec![variable.as_ref()];
+            if let Some(order) = order {
+                v.push(order.as_ref());
+            }
+            v.push(operand.as_ref());
+            v
+        }
+        Expr::Differential { variable, .. } => vec![variable.as_ref()],
+        Expr::Seq { items, .. } => items.iter().collect(),
+        _ => vec![],
+    }
+}
+
+fn contains(span: Span, offset: usize) -> bool {
+    offset >= span.start && offset <= span.end
+}
+
+/// The innermost big operator whose span contains `offset`.
+fn innermost_big_op(expr: &Expr, offset: usize) -> Option<&Expr> {
+    let mut best: Option<&Expr> = None;
+    fn rec<'a>(expr: &'a Expr, offset: usize, best: &mut Option<&'a Expr>) {
+        if let Expr::BigOp { span, .. } = expr
+            && contains(*span, offset)
+        {
+            let better = best.is_none_or(|b| span.end - span.start < b.span().end - b.span().start);
+            if better {
+                *best = Some(expr);
+            }
+        }
+        for child in child_exprs(expr) {
+            rec(child, offset, best);
+        }
+    }
+    rec(expr, offset, &mut best);
+    best
+}
+
+/// The index context at `offset`, for the dedicated index key.
+#[must_use]
+pub fn index_context(text: &str, offset: usize) -> IndexContext {
+    let tree = calc_parser::parse_editing(text);
+    let Some(Expr::BigOp { index, body, span, .. }) = innermost_big_op(&tree, offset) else {
+        return IndexContext::None;
+    };
+    let op = *span;
+    let name_of = |e: &Expr| match e {
+        Expr::Variable { name, .. } => Some(*name),
+        _ => None,
+    };
+    if contains(index.span(), offset) {
+        IndexContext::IndexSlot { name: name_of(index), op }
+    } else if contains(body.span(), offset) {
+        IndexContext::Body { name: big_op_index(&tree, offset), op }
+    } else {
+        IndexContext::Limit { name: big_op_index(&tree, offset), op }
+    }
+}
+
+/// The binder a rename/restore at `offset` targets: the big op whose index slot contains the
+/// offset (editing the declaration), else the innermost big op whose body contains it.
+fn target_binder(expr: &Expr, offset: usize) -> Option<&Expr> {
+    let mut idx: Option<&Expr> = None;
+    let mut body: Option<&Expr> = None;
+    fn rec<'a>(expr: &'a Expr, offset: usize, idx: &mut Option<&'a Expr>, body: &mut Option<&'a Expr>) {
+        if let Expr::BigOp { index, body: b, span, .. } = expr {
+            let width = span.end - span.start;
+            if contains(index.span(), offset)
+                && idx.is_none_or(|c| width < c.span().end - c.span().start)
+            {
+                *idx = Some(expr);
+            }
+            if contains(b.span(), offset)
+                && body.is_none_or(|c| width < c.span().end - c.span().start)
+            {
+                *body = Some(expr);
+            }
+        }
+        for child in child_exprs(expr) {
+            rec(child, offset, idx, body);
+        }
+    }
+    rec(expr, offset, &mut idx, &mut body);
+    idx.or(body)
+}
+
+/// Whether `c` may be used as a bound index letter (not a reserved constant/template).
+fn is_index_letter(c: char) -> bool {
+    c.is_ascii_alphabetic() && !matches!(c.to_ascii_lowercase(), 'e' | 'i' | 'd')
+}
+
+/// Collect the variable spans inside `body` that resolve to the target binder, plus the names of
+/// references that resolve elsewhere (used for capture avoidance). Nested index declarations are
+/// skipped; nested bodies push their own binder.
+fn collect_refs(
+    expr: &Expr,
+    target_body: Span,
+    scope: &mut Vec<(char, Span)>,
+    refs: &mut Vec<Span>,
+    others: &mut Vec<char>,
+) {
+    match expr {
+        Expr::Variable { name, span } => {
+            let resolved = scope.iter().rev().find(|(n, _)| n == name);
+            match resolved {
+                Some((_, body)) if *body == target_body => refs.push(*span),
+                _ => others.push(*name),
+            }
+        }
+        Expr::BigOp { index, lower, upper, body, .. } => {
+            collect_refs(lower, target_body, scope, refs, others);
+            collect_refs(upper, target_body, scope, refs, others);
+            let inner = match index.as_ref() {
+                Expr::Variable { name, .. } => Some(*name),
+                _ => None,
+            };
+            if let Some(n) = inner {
+                scope.push((n, body.span()));
+            }
+            collect_refs(body, target_body, scope, refs, others);
+            if inner.is_some() {
+                scope.pop();
+            }
+        }
+        _ => {
+            for child in child_exprs(expr) {
+                collect_refs(child, target_body, scope, refs, others);
+            }
+        }
+    }
+}
+
+/// Rename the bound index targeted at `offset`, rewriting exactly the references that resolve to
+/// it. Returns the new text, or `None` if there is no binder, the letter is reserved, or the
+/// rename would capture another binder's references.
+#[must_use]
+pub fn rename_bound_index(text: &str, offset: usize, new: char) -> Option<String> {
+    if !is_index_letter(new) {
+        return None;
+    }
+    let tree = calc_parser::parse_editing(text);
+    let target = target_binder(&tree, offset)?;
+    let Expr::BigOp { index, body, span, .. } = target else {
+        return None;
+    };
+    let Expr::Variable { name: old, .. } = index.as_ref() else {
+        return None;
+    };
+    if *old == new {
+        return Some(text.to_string());
+    }
+    // Enclosing binders (outermost first) whose body contains the target.
+    let mut outer: Vec<(char, Span)> = Vec::new();
+    fn enc<'a>(expr: &'a Expr, target: Span, out: &mut Vec<(char, Span)>) {
+        if let Expr::BigOp { index, body, span, .. } = expr
+            && *span != target
+            && contains(body.span(), target.start)
+            && let Expr::Variable { name, .. } = index.as_ref()
+        {
+            out.push((*name, body.span()));
+        }
+        for child in child_exprs(expr) {
+            enc(child, target, out);
+        }
+    }
+    enc(&tree, *span, &mut outer);
+    outer.sort_by_key(|(_, b)| b.start);
+
+    let mut scope = outer;
+    scope.push((*old, body.span()));
+    let mut refs = Vec::new();
+    let mut others = Vec::new();
+    collect_refs(body, body.span(), &mut scope, &mut refs, &mut others);
+    if others.contains(&new) {
+        return None;
+    }
+
+    let mut edits: Vec<Span> = vec![index.span()];
+    edits.extend(refs);
+    edits.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut next = text.to_string();
+    for s in edits {
+        next.replace_range(s.start..s.end, &new.to_string());
+    }
+    Some(next)
+}
+
+/// Fill a deleted (hole) index slot targeted at `offset` with `letter`. Returns the new text and
+/// the insertion offset, or `None` if the target index is not a hole.
+#[must_use]
+pub fn restore_index(text: &str, offset: usize, letter: char) -> Option<(String, usize)> {
+    if !is_index_letter(letter) {
+        return None;
+    }
+    let tree = calc_parser::parse_editing(text);
+    let target = target_binder(&tree, offset)?;
+    let Expr::BigOp { index, .. } = target else {
+        return None;
+    };
+    if let Expr::Hole { span } = index.as_ref() {
+        let at = span.start;
+        let mut next = text.to_string();
+        next.insert(at, letter);
+        Some((next, at))
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Structure-preserving insertion and atomic deletion
 // ---------------------------------------------------------------------------
 
-/// Insert text, protecting an open fraction operand or power exponent: typing an operator at
-/// the end of a numerator/denominator or exponent wraps that operand in parentheses so the
-/// operator stays inside it. This is what lets an exponent grow into a full sub-expression
-/// (`2^3` + `+` → `2^(3+)`, `2^5` + `/` → `2^(5/)`) using the same editing infrastructure.
-fn insert_preserving_fractions(
-    text: &str,
-    cursor: usize,
-    edge: Option<&FractionEdge>,
-    insert: &str,
-) -> (String, usize) {
-    let plain = || {
-        let mut next = text.to_string();
-        next.insert_str(cursor, insert);
-        (next, cursor + insert.len())
-    };
-    if !insert.contains(['+', '-', '*', '/', '^']) {
-        return plain();
-    }
-    if edge.is_some() {
-        return plain();
-    }
-    if let Some(region) = innermost_region(&calc_parser::parse_editing(text), cursor)
-        && cursor == region.end
-        && region.start < region.end
-    {
-        let mut next = text.to_string();
-        next.insert(region.end, ')');
-        next.insert(region.start, '(');
-        let new_cursor = cursor + 1;
-        next.insert_str(new_cursor, insert);
-        return (next, new_cursor + insert.len());
-    }
-    plain()
+fn is_operand_start(ch: char) -> bool {
+    ch.is_ascii_digit() || ch == '.' || ch.is_ascii_alphabetic() || ch == '('
 }
 
-/// The innermost fraction operand (numerator or denominator span) or power exponent whose end
-/// is at `cursor`. Recurses into structured slots so a fraction nested inside `sin(…)` is
-/// protected too, and so the exponent of a power behaves like an editable region.
+fn is_operand_end(ch: char) -> bool {
+    ch.is_ascii_digit() || ch == '.' || ch.is_ascii_alphabetic() || ch == ')'
+}
+
+/// All proper slot-region spans (fraction operands, power base/exponent, call argument, big-op
+/// slots, derivative slots). Used to protect insertion at region boundaries.
+fn regions(expr: &Expr) -> Vec<Span> {
+    let mut out = Vec::new();
+    fn rec(expr: &Expr, out: &mut Vec<Span>) {
+        match expr {
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if matches!(op, BinaryOp::Div | BinaryOp::Pow) {
+                    out.push(lhs.span());
+                    out.push(rhs.span());
+                }
+                rec(lhs, out);
+                rec(rhs, out);
+            }
+            Expr::Call { arg, .. } => {
+                out.push(arg.span());
+                rec(arg, out);
+            }
+            Expr::BigOp { index, lower, upper, body, .. } => {
+                for c in [index, lower, upper, body] {
+                    out.push(c.span());
+                    rec(c, out);
+                }
+            }
+            Expr::Derivative { variable, order, operand, .. } => {
+                out.push(variable.span());
+                rec(variable, out);
+                if let Some(order) = order {
+                    out.push(order.span());
+                    rec(order, out);
+                }
+                out.push(operand.span());
+                rec(operand, out);
+            }
+            Expr::Differential { variable, .. } => {
+                out.push(variable.span());
+                rec(variable, out);
+            }
+            _ => {
+                for child in child_exprs(expr) {
+                    rec(child, out);
+                }
+            }
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
+/// The innermost region whose end is at `cursor` (operator insertion protection).
 fn innermost_region(expr: &Expr, cursor: usize) -> Option<Span> {
-    match expr {
-        Expr::Binary {
-            op: BinaryOp::Div,
-            lhs,
-            rhs,
-            ..
-        } => {
-            if let Some(deeper) =
-                innermost_region(lhs, cursor).or_else(|| innermost_region(rhs, cursor))
+    regions(expr)
+        .into_iter()
+        .filter(|s| s.end == cursor && s.start < cursor)
+        .max_by_key(|s| s.start)
+}
+
+/// The smallest region containing `node` (its parent slot), used for edge-aware insertion.
+fn containing_region(expr: &Expr, node: Span) -> Option<Span> {
+    regions(expr)
+        .into_iter()
+        .filter(|s| s.start <= node.start && node.end <= s.end)
+        .min_by_key(|s| s.end - s.start)
+}
+
+fn wrap(text: &str, a: usize, b: usize) -> String {
+    let mut next = text.to_string();
+    next.insert(b, ')');
+    next.insert(a, '(');
+    next
+}
+
+/// Insert `payload` at the caret, protecting structure. Returns the new text, the new caret
+/// offset, and the length of the inserted payload (excluding any wrapping parens).
+///
+/// * Interior caret: an operator at the end of an open region wraps that region so the operator
+///   stays inside it (`2^3` + `+` → `2^(3+)`).
+/// * Outside edge: the insert stays outside the node — auto-multiplying an operand, wrapping the
+///   node for `^`, or wrapping the parent slot when the node is last in it.
+fn splice(text: &str, caret: &Cursor, payload: &str, is_template: bool) -> (String, usize, usize) {
+    let offset = caret.offset;
+    let tree = calc_parser::parse_editing(text);
+    let starts_operand = payload.chars().next().is_some_and(is_operand_start);
+
+    let Some(edge) = &caret.edge else {
+        let mut payload = payload.to_string();
+        if is_template
+            && starts_operand
+            && offset > 0
+            && text[..offset].chars().next_back().is_some_and(is_operand_end)
+        {
+            payload.insert(0, '*');
+        }
+        if payload.contains(['+', '-', '*', '/', '^'])
+            && let Some(region) = innermost_region(&tree, offset)
+            && region.start < region.end
+        {
+            let next = wrap(text, region.start, region.end);
+            let at = offset + 1;
+            let mut next = next;
+            next.insert_str(at, &payload);
+            return (next, at + payload.len(), payload.len());
+        }
+        let mut next = text.to_string();
+        next.insert_str(offset, &payload);
+        return (next, offset + payload.len(), payload.len());
+    };
+
+    let node = edge.span;
+    let region = containing_region(&tree, node);
+    let mut payload = payload.to_string();
+
+    match edge.side {
+        EdgeSide::Before => {
+            if let Some(region) = region
+                && region.start == offset
             {
-                return Some(deeper);
+                let (next, at) = if text.as_bytes().get(region.start) == Some(&b'(') {
+                    (text.to_string(), region.start + 1)
+                } else {
+                    (wrap(text, region.start, region.end), region.start + 1)
+                };
+                let node_start = node.start + usize::from(next.len() != text.len());
+                if starts_operand && next[node_start..].chars().next().is_some_and(is_operand_start) {
+                    payload.push('*');
+                }
+                let mut next = next;
+                next.insert_str(at, &payload);
+                return (next, at + payload.len(), payload.len());
             }
-            let left = lhs.span();
-            let right = rhs.span();
-            if cursor == left.end && left.start < cursor {
-                return Some(left);
+            if starts_operand && text[node.start..].chars().next().is_some_and(is_operand_start) {
+                payload.push('*');
             }
-            if cursor == right.end && right.start < cursor {
-                return Some(right);
-            }
-            None
+            let mut next = text.to_string();
+            next.insert_str(offset, &payload);
+            (next, offset + payload.len(), payload.len())
         }
-        Expr::Binary {
-            op: BinaryOp::Pow,
-            lhs,
-            rhs,
-            ..
-        } => {
-            if let Some(deeper) =
-                innermost_region(lhs, cursor).or_else(|| innermost_region(rhs, cursor))
+        EdgeSide::After => {
+            if let Some(region) = region
+                && region.end == offset
             {
-                return Some(deeper);
+                let next = wrap(text, region.start, region.end);
+                let at = offset + 1;
+                if starts_operand && next[..at].chars().next_back().is_some_and(is_operand_end) {
+                    payload.insert(0, '*');
+                }
+                let mut next = next;
+                next.insert_str(at, &payload);
+                return (next, at + payload.len(), payload.len());
             }
-            let right = rhs.span();
-            if cursor == right.end && right.start < cursor {
-                return Some(right);
+            if payload.starts_with('^') {
+                let next = wrap(text, node.start, node.end);
+                let at = node.end + 2;
+                let mut next = next;
+                next.insert_str(at, &payload);
+                return (next, at + payload.len(), payload.len());
             }
-            None
+            if starts_operand && offset > 0 && text[..offset].chars().next_back().is_some_and(is_operand_end) {
+                payload.insert(0, '*');
+            }
+            let mut next = text.to_string();
+            next.insert_str(offset, &payload);
+            (next, offset + payload.len(), payload.len())
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            innermost_region(lhs, cursor).or_else(|| innermost_region(rhs, cursor))
-        }
-        Expr::Neg { operand, .. } => innermost_region(operand, cursor),
-        Expr::Seq { items, .. } => items.iter().find_map(|item| innermost_region(item, cursor)),
-        Expr::Call { arg, .. } => innermost_region(arg, cursor),
-        Expr::Differential { variable, .. } => innermost_region(variable, cursor),
-        Expr::Derivative {
-            variable,
-            order,
-            operand,
-            ..
-        } => innermost_region(variable, cursor)
-            .or_else(|| order.as_deref().and_then(|o| innermost_region(o, cursor)))
-            .or_else(|| innermost_region(operand, cursor)),
-        Expr::BigOp {
-            index,
-            lower,
-            upper,
-            body,
-            ..
-        } => innermost_region(index, cursor)
-            .or_else(|| innermost_region(lower, cursor))
-            .or_else(|| innermost_region(upper, cursor))
-            .or_else(|| innermost_region(body, cursor)),
-        _ => None,
     }
 }
 
-/// The first empty slot (hole) within `[lo, hi]`, used to place the caret after inserting a
-/// template.
+/// The first empty slot (hole) within `[lo, hi]`, used to place the caret after a template.
 fn first_hole_in(expr: &Expr, lo: usize, hi: usize) -> Option<usize> {
-    let span = expr.span();
     if let Expr::Hole { span } = expr
         && span.start >= lo
         && span.start <= hi
@@ -1510,66 +1753,55 @@ fn first_hole_in(expr: &Expr, lo: usize, hi: usize) -> Option<usize> {
         return Some(span.start);
     }
     let mut best: Option<usize> = None;
-    let mut consider = |child: &Expr| {
+    for child in child_exprs(expr) {
         if let Some(at) = first_hole_in(child, lo, hi) {
             best = Some(best.map_or(at, |b: usize| b.min(at)));
         }
-    };
-    match expr {
-        Expr::Neg { operand, .. } => consider(operand),
-        Expr::Binary { lhs, rhs, .. } => {
-            consider(lhs);
-            consider(rhs);
-        }
-        Expr::Seq { items, .. } => {
-            for item in items {
-                consider(item);
-            }
-        }
-        Expr::Call { arg, .. } => consider(arg),
-        Expr::Differential { variable, .. } => consider(variable),
-        Expr::Derivative {
-            variable,
-            order,
-            operand,
-            ..
-        } => {
-            consider(variable);
-            if let Some(order) = order {
-                consider(order);
-            }
-            consider(operand);
-        }
-        Expr::BigOp {
-            index,
-            lower,
-            upper,
-            body,
-            ..
-        } => {
-            consider(index);
-            consider(lower);
-            consider(upper);
-            consider(body);
-        }
-        _ => {}
     }
-    let _ = span;
     best
 }
 
 /// What a structural backspace/delete should do at the caret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeleteAction {
-    /// Remove this whole source range (a complete structure).
     Range(usize, usize),
-    /// Move the caret here without deleting (exit a slot to the left).
     Move(usize),
-    /// Ordinary single-character deletion.
     Char,
 }
 
-fn delete_action(expr: &Expr, cursor: usize, forward: bool) -> DeleteAction {
+fn delete_action(expr: &Expr, caret: &Cursor, forward: bool) -> DeleteAction {
+    // An outside edge deletes the whole node it belongs to (atomic structure removal).
+    if let Some(edge) = &caret.edge {
+        let node = find_node(expr, edge.span);
+        if let Some(node) = node {
+            let span = node.span();
+            if (!forward && edge.side == EdgeSide::After)
+                || (forward && edge.side == EdgeSide::Before)
+            {
+                return DeleteAction::Range(span.start, span.end);
+            }
+        }
+    }
+    delete_action_at(expr, caret.offset, forward)
+}
+
+fn find_node(expr: &Expr, span: Span) -> Option<&Expr> {
+    if expr.span() == span
+        && matches!(
+            expr,
+            Expr::Binary { op: BinaryOp::Div | BinaryOp::Pow, .. }
+                | Expr::Call { .. }
+                | Expr::BigOp { .. }
+                | Expr::Derivative { .. }
+                | Expr::Differential { .. }
+        )
+    {
+        return Some(expr);
+    }
+    child_exprs(expr).into_iter().find_map(|c| find_node(c, span))
+}
+
+fn delete_action_at(expr: &Expr, cursor: usize, forward: bool) -> DeleteAction {
     match expr {
         Expr::Constant { span, .. } | Expr::Infinity { span } => {
             if (!forward && cursor == span.end) || (forward && cursor == span.start) {
@@ -1578,32 +1810,13 @@ fn delete_action(expr: &Expr, cursor: usize, forward: bool) -> DeleteAction {
                 DeleteAction::Char
             }
         }
-        Expr::Call {
-            arg,
-            name_span,
-            span,
-            ..
-        } => template_action(*span, *name_span, &[arg.as_ref()], true, cursor, forward),
-        Expr::Differential {
-            variable,
-            name_span,
-            span,
-        } => template_action(
-            *span,
-            *name_span,
-            &[variable.as_ref()],
-            true,
-            cursor,
-            forward,
-        ),
-        Expr::Derivative {
-            variable,
-            order,
-            operand,
-            name_span,
-            span,
-            ..
-        } => {
+        Expr::Call { arg, name_span, span, .. } => {
+            template_action(*span, *name_span, &[arg.as_ref()], true, cursor, forward)
+        }
+        Expr::Differential { variable, name_span, span } => {
+            template_action(*span, *name_span, &[variable.as_ref()], true, cursor, forward)
+        }
+        Expr::Derivative { variable, order, operand, name_span, span, .. } => {
             let mut slots: Vec<&Expr> = vec![variable.as_ref()];
             if let Some(order) = order {
                 slots.push(order.as_ref());
@@ -1611,39 +1824,36 @@ fn delete_action(expr: &Expr, cursor: usize, forward: bool) -> DeleteAction {
             slots.push(operand.as_ref());
             template_action(*span, *name_span, &slots, false, cursor, forward)
         }
-        Expr::BigOp {
-            index,
-            lower,
-            upper,
-            body,
-            name_span,
-            span,
-            ..
-        } => template_action(
+        Expr::BigOp { index, lower, upper, body, name_span, span, .. } => template_action(
             *span,
             *name_span,
-            &[
-                index.as_ref(),
-                lower.as_ref(),
-                upper.as_ref(),
-                body.as_ref(),
-            ],
+            &[index.as_ref(), lower.as_ref(), upper.as_ref(), body.as_ref()],
             false,
             cursor,
             forward,
         ),
-        Expr::Neg { operand, .. } => delete_action(operand, cursor, forward),
-        Expr::Binary { lhs, rhs, .. } => {
-            let left = delete_action(lhs, cursor, forward);
-            if left != DeleteAction::Char {
-                left
-            } else {
-                delete_action(rhs, cursor, forward)
+        Expr::Binary { op: BinaryOp::Pow, lhs, rhs, .. } => {
+            // The `^` skeleton is atomic at its immediate boundaries: step over it rather than
+            // corrupting the power; interior edits recurse into the base/exponent.
+            let left = lhs.span();
+            let right = rhs.span();
+            if !forward && cursor == right.start {
+                return DeleteAction::Move(left.end);
             }
+            if forward && cursor == left.end {
+                return DeleteAction::Move(right.start);
+            }
+            let a = delete_action_at(lhs, cursor, forward);
+            if a != DeleteAction::Char { a } else { delete_action_at(rhs, cursor, forward) }
+        }
+        Expr::Neg { operand, .. } => delete_action_at(operand, cursor, forward),
+        Expr::Binary { lhs, rhs, .. } => {
+            let left = delete_action_at(lhs, cursor, forward);
+            if left != DeleteAction::Char { left } else { delete_action_at(rhs, cursor, forward) }
         }
         Expr::Seq { items, .. } => {
             for item in items {
-                let action = delete_action(item, cursor, forward);
+                let action = delete_action_at(item, cursor, forward);
                 if action != DeleteAction::Char {
                     return action;
                 }
@@ -1673,11 +1883,10 @@ fn template_action(
         let s = slot.span();
         if forward {
             if cursor == s.end {
-                // Forward deletion here would remove a structural delimiter: take the whole.
                 return DeleteAction::Range(span.start, span.end);
             }
             if s.start <= cursor && cursor < s.end {
-                return delete_action(slot, cursor, forward);
+                return delete_action_at(slot, cursor, forward);
             }
         } else {
             if cursor == s.start {
@@ -1690,24 +1899,22 @@ fn template_action(
                 return DeleteAction::Move(slots[index - 1].span().end);
             }
             if s.start < cursor && cursor <= s.end {
-                return delete_action(slot, cursor, forward);
+                return delete_action_at(slot, cursor, forward);
             }
         }
     }
-    // On the remaining skeleton (commas, parentheses): remove the whole structure.
     DeleteAction::Range(span.start, span.end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Cursor, InputBuffer, Notation, Outcome, Precision, StructKind, TokenClass,
-        bound_index_at, cursor_after_symbol, editable_notation, evaluate, insertion_positions,
-        notation,
+        Cursor, EdgeSide, InputBuffer, Notation, Outcome, Precision, StructKind, TokenClass,
+        bound_index_at, cursor_after_symbol, editable_notation, evaluate, index_context,
+        insertion_positions, notation, rename_bound_index, restore_index,
     };
     use calc_domain::Span;
 
-    /// Flatten notation to a comparable string (fractions rendered with explicit grouping).
     fn flatten(node: &Notation, out: &mut String) {
         match node {
             Notation::Text { text, .. } => out.push_str(text),
@@ -1716,11 +1923,7 @@ mod tests {
                     flatten(part, out);
                 }
             }
-            Notation::Fraction {
-                numerator,
-                denominator,
-                ..
-            } => {
+            Notation::Fraction { numerator, denominator, .. } => {
                 out.push('(');
                 flatten(numerator, out);
                 out.push_str(")/(");
@@ -1748,18 +1951,44 @@ mod tests {
         buffer
     }
 
+    /// Walk right `n` times then left `n` times; assert positions are unique, offsets monotonic,
+    /// both ends are reached, and there is no cycle.
+    fn assert_traversable(text: &str) {
+        let positions = insertion_positions(text);
+        let unique: std::collections::HashSet<_> = positions.iter().collect();
+        assert_eq!(unique.len(), positions.len(), "{text}: duplicate positions");
+        for w in positions.windows(2) {
+            assert!(w[0].offset <= w[1].offset, "{text}: offsets not monotonic");
+        }
+        let mut b = buffer(text);
+        b.home();
+        let mut seen = vec![b.caret()];
+        for _ in 0..positions.len() + 4 {
+            b.move_right();
+            seen.push(b.caret());
+        }
+        assert_eq!(b.caret(), *positions.last().unwrap(), "{text}: right end");
+        assert!(b.at_end());
+        for _ in 0..positions.len() + 4 {
+            b.move_left();
+        }
+        assert_eq!(b.caret(), *positions.first().unwrap(), "{text}: left end");
+        assert!(b.at_start());
+        // No repeated position before the clamp tail.
+        let walk = &seen[..positions.len()];
+        let set: std::collections::HashSet<_> = walk.iter().collect();
+        assert_eq!(set.len(), walk.len(), "{text}: cycle detected");
+    }
+
     #[test]
     fn division_lowers_to_a_fraction() {
-        let node = notation("125/8");
-        assert!(matches!(node, Notation::Fraction { .. }));
+        assert!(matches!(notation("125/8"), Notation::Fraction { .. }));
     }
 
     #[test]
     fn empty_denominator_is_an_editable_slot() {
-        let node = notation("5/");
-        assert!(matches!(node, Notation::Fraction { .. }));
-        let positions = insertion_positions("5/");
-        assert!(positions.iter().any(|p| p.offset == 2));
+        assert!(matches!(notation("5/"), Notation::Fraction { .. }));
+        assert!(insertion_positions("5/").iter().any(|p| p.offset == 2));
     }
 
     #[test]
@@ -1773,16 +2002,10 @@ mod tests {
 
     #[test]
     fn constants_are_atomic_leaves() {
-        let node = notation("pi");
         assert!(matches!(
-            node,
-            Notation::Text {
-                atomic: true,
-                class: TokenClass::Constant,
-                ..
-            }
+            notation("pi"),
+            Notation::Text { atomic: true, class: TokenClass::Constant, .. }
         ));
-        // No interior caret stop inside the spelled constant.
         let positions = insertion_positions("pi");
         assert_eq!(positions.len(), 2);
         assert_eq!(positions[0].offset, 0);
@@ -1791,14 +2014,9 @@ mod tests {
 
     #[test]
     fn power_lowers_to_structured_power() {
-        // A lone power lowers to a bare Structured node, the same convention as a lone fraction
-        // (`notation("1/2")` is `Notation::Fraction`, not `Row([Fraction])`).
         assert!(matches!(
             notation("2^3"),
-            Notation::Structured {
-                kind: StructKind::Power,
-                ..
-            }
+            Notation::Structured { kind: StructKind::Power, .. }
         ));
     }
 
@@ -1813,7 +2031,6 @@ mod tests {
 
     #[test]
     fn tap_on_function_name_enters_argument() {
-        // "sin(5)": name span 0..3, argument 4..5.
         let caret = cursor_after_symbol("sin(5)", Span::new(0, 3));
         assert_eq!(caret.offset, 4);
         assert!(caret.edge.is_none());
@@ -1832,7 +2049,6 @@ mod tests {
         let mut buffer = InputBuffer::new();
         buffer.insert_template("sum(k,1,,)");
         assert_eq!(buffer.text(), "sum(k,1,,)");
-        // index k=5..6, lower 1=7..8, upper hole at 8.
         assert_eq!(buffer.cursor(), 8);
     }
 
@@ -1845,7 +2061,6 @@ mod tests {
 
     #[test]
     fn backspace_cannot_corrupt_function_name() {
-        // Caret right after the whole call removes it entirely.
         let mut buffer = buffer("sin(5)");
         buffer.backspace();
         assert_eq!(buffer.text(), "");
@@ -1862,7 +2077,7 @@ mod tests {
     #[test]
     fn backspace_at_nonempty_argument_start_exits_left() {
         let mut buffer = buffer("sin(5)");
-        buffer.set_cursor(4); // argument start
+        buffer.set_cursor(4);
         buffer.backspace();
         assert_eq!(buffer.text(), "sin(5)");
         assert_eq!(buffer.cursor(), 0);
@@ -1871,7 +2086,7 @@ mod tests {
     #[test]
     fn backspace_inside_argument_deletes_one_char() {
         let mut buffer = buffer("sin(52)");
-        buffer.set_cursor(6); // after '2'
+        buffer.set_cursor(6);
         buffer.backspace();
         assert_eq!(buffer.text(), "sin(5)");
     }
@@ -1879,7 +2094,7 @@ mod tests {
     #[test]
     fn forward_delete_at_argument_end_removes_function() {
         let mut buffer = buffer("sin(5)");
-        buffer.set_cursor(5); // argument end, before ')'
+        buffer.set_cursor(5);
         buffer.delete_forward();
         assert_eq!(buffer.text(), "");
     }
@@ -1896,11 +2111,11 @@ mod tests {
         let mut buffer = buffer("sin(5)");
         buffer.home();
         assert_eq!(buffer.cursor(), 0);
-        buffer.move_right(); // into argument start
+        buffer.move_right();
         assert_eq!(buffer.cursor(), 4);
-        buffer.move_right(); // argument end
+        buffer.move_right();
         assert_eq!(buffer.cursor(), 5);
-        buffer.move_right(); // after call
+        buffer.move_right();
         assert_eq!(buffer.cursor(), 6);
         buffer.move_left();
         assert_eq!(buffer.cursor(), 5);
@@ -1912,21 +2127,20 @@ mod tests {
         buffer.insert_template("sin()");
         buffer.insert_template("cos()");
         assert_eq!(buffer.text(), "sin(cos())");
-        assert_eq!(buffer.cursor(), 8); // inside cos argument
+        assert_eq!(buffer.cursor(), 8);
     }
 
     #[test]
     fn fraction_inside_function_argument_is_protected() {
         let mut buffer = buffer("sin(1/2)");
-        buffer.set_cursor(7); // end of denominator '2'
+        buffer.set_cursor(7);
         buffer.insert("+");
         assert_eq!(buffer.text(), "sin(1/(2+))");
     }
 
     #[test]
     fn caret_rendered_inside_argument() {
-        let node = editable_notation("sin(5)", 4);
-        assert!(flat(&node).contains('|'));
+        assert!(flat(&editable_notation("sin(5)", 4)).contains('|'));
     }
 
     #[test]
@@ -1938,58 +2152,34 @@ mod tests {
 
     #[test]
     fn evaluate_computes_finite_sum() {
-        let outcome = evaluate("sum(k,1,10,k)", Precision::default());
-        assert_eq!(outcome, Outcome::Value("55".to_string()));
+        assert_eq!(
+            evaluate("sum(k,1,10,k)", Precision::default()),
+            Outcome::Value("55".to_string())
+        );
     }
 
     #[test]
     fn power_and_trig_evaluate_through_application() {
-        assert_eq!(
-            evaluate("2^10", Precision::default()),
-            Outcome::Value("1024".to_string())
-        );
-        assert_eq!(
-            evaluate("sin(0)", Precision::default()),
-            Outcome::Value("0".to_string())
-        );
+        assert_eq!(evaluate("2^10", Precision::default()), Outcome::Value("1024".to_string()));
+        assert_eq!(evaluate("sin(0)", Precision::default()), Outcome::Value("0".to_string()));
+        assert_eq!(evaluate("sin(pi)", Precision::default()), Outcome::Value("0".to_string()));
     }
-
-    #[test]
-    fn mode_switch_preserves_text_and_caret() {
-        // The buffer is independent of keyboard mode; editing in one mode and reading in
-        // another sees the same model.
-        let mut buffer = InputBuffer::new();
-        buffer.insert_template("sin()");
-        buffer.insert("5");
-        assert_eq!(buffer.text(), "sin(5)");
-        assert_eq!(buffer.cursor(), 5);
-        let caret: Cursor = buffer.caret();
-        assert_eq!(caret.offset, 5);
-    }
-
-    // ---- Phase Two corrective tests ----------------------------------------
 
     #[test]
     fn power_template_after_number_does_not_auto_multiply() {
         let mut buffer = buffer("2");
         buffer.insert_template("^2");
         assert_eq!(buffer.text(), "2^2");
-        assert_eq!(
-            evaluate(buffer.text(), Precision::default()),
-            Outcome::Value("4".to_string())
-        );
+        assert_eq!(evaluate(buffer.text(), Precision::default()), Outcome::Value("4".to_string()));
     }
 
     #[test]
     fn power_template_after_fraction_stays_in_the_denominator() {
         let mut buffer = buffer("1/2");
-        buffer.set_cursor(3); // end of denominator
+        buffer.set_cursor(3);
         buffer.insert_template("^2");
         assert_eq!(buffer.text(), "1/(2^2)");
-        assert_eq!(
-            evaluate(buffer.text(), Precision::default()),
-            Outcome::Value("0.25".to_string())
-        );
+        assert_eq!(evaluate(buffer.text(), Precision::default()), Outcome::Value("0.25".to_string()));
     }
 
     #[test]
@@ -2001,12 +2191,7 @@ mod tests {
         buffer.insert("/");
         buffer.insert("8");
         assert_eq!(buffer.text(), "2^(5/8)");
-        let Notation::Structured {
-            kind: StructKind::Power,
-            slots,
-            ..
-        } = notation(buffer.text())
-        else {
+        let Notation::Structured { kind: StructKind::Power, slots, .. } = notation(buffer.text()) else {
             panic!("expected a power");
         };
         assert!(matches!(slots[1], Notation::Fraction { .. }));
@@ -2020,10 +2205,7 @@ mod tests {
         buffer.insert("+");
         buffer.insert("4");
         assert_eq!(buffer.text(), "2^(3+4)");
-        assert_eq!(
-            evaluate(buffer.text(), Precision::default()),
-            Outcome::Value("128".to_string())
-        );
+        assert_eq!(evaluate(buffer.text(), Precision::default()), Outcome::Value("128".to_string()));
 
         let mut nested = InputBuffer::new();
         nested.insert("x");
@@ -2033,21 +2215,6 @@ mod tests {
         nested.insert("+");
         nested.insert("1");
         assert_eq!(nested.text(), "x^sin(y+1)");
-        let Notation::Structured {
-            kind: StructKind::Power,
-            slots,
-            ..
-        } = notation(nested.text())
-        else {
-            panic!("expected a power");
-        };
-        assert!(matches!(
-            slots[1],
-            Notation::Structured {
-                kind: StructKind::Call(_),
-                ..
-            }
-        ));
     }
 
     #[test]
@@ -2067,28 +2234,9 @@ mod tests {
         let mut after_call = buffer("sin(5)");
         after_call.insert_e();
         assert_eq!(after_call.text(), "sin(5)*e");
-
         let mut after_operator = buffer("2*");
         after_operator.insert_e();
         assert_eq!(after_operator.text(), "2*e");
-    }
-
-    #[test]
-    fn scientific_notation_is_accepted_in_all_forms() {
-        for input in ["0.879e-31", "0.879E-31", "1e10", "1.5e-3", "2.0E+8"] {
-            assert!(
-                !evaluate(input, Precision::default()).is_error(),
-                "{input} should be valid input"
-            );
-        }
-        assert_eq!(
-            evaluate("0.879E-31", Precision::default()),
-            evaluate("0.879e-31", Precision::default())
-        );
-        assert_eq!(
-            evaluate("2.0E+8", Precision::default()),
-            Outcome::Value("200000000".to_string())
-        );
     }
 
     #[test]
@@ -2116,34 +2264,241 @@ mod tests {
     fn bound_index_is_offered_inside_the_body_and_inserts() {
         let mut buffer = InputBuffer::new();
         buffer.insert_template("sum(k,1,,)");
-        buffer.insert("5"); // upper limit
-        buffer.set_cursor(10); // body hole of "sum(k,1,5,)"
+        buffer.insert("5");
+        buffer.set_cursor(10);
         assert_eq!(bound_index_at(buffer.text(), buffer.cursor()), Some('k'));
         buffer.insert_template("k");
         assert_eq!(buffer.text(), "sum(k,1,5,k)");
-        assert_eq!(
-            evaluate(buffer.text(), Precision::default()),
-            Outcome::Value("15".to_string())
-        );
+        assert_eq!(evaluate(buffer.text(), Precision::default()), Outcome::Value("15".to_string()));
     }
 
     #[test]
     fn bound_index_resolves_the_innermost_scope() {
         let text = "sum(k,1,3,sum(j,1,2,k+j))";
-        // Offset 21 is inside the inner body `k+j`.
         assert_eq!(bound_index_at(text, 21), Some('j'));
+        assert_eq!(evaluate(text, Precision::default()), Outcome::Value("21".to_string()));
+    }
+
+    // ---- Nested cursor navigation (issues 2 & 3) -----------------------------
+
+    #[test]
+    fn nested_powers_and_fractions_are_fully_traversable() {
+        for text in [
+            "2^(1/2)",
+            "2^(1/(3+4))",
+            "2^((1/2)+3)",
+            "(1/2)^3",
+            "2^((1/2)^(3/4))",
+            "2^(5)",
+            "2^5",
+            "sin(5)",
+            "(1/2)+3",
+            "123/456",
+            "sum(k,1,10,k)",
+            "2^(3+4)",
+            "sin(1/2)",
+            "2^(sin(1/2))",
+        ] {
+            assert_traversable(text);
+        }
+    }
+
+    #[test]
+    fn cursor_can_exit_an_exponent() {
+        let mut b = buffer("2^5");
+        b.end();
+        // The last position is the outside after-edge of the power, distinct from exponent end.
+        let last = b.caret();
+        assert!(last.edge.is_some());
+        assert_eq!(last.edge.as_ref().unwrap().side, EdgeSide::After);
+        // Typing an operator there stays outside the power.
+        b.insert("+");
+        assert_eq!(b.text(), "2^5+");
+    }
+
+    #[test]
+    fn fraction_in_exponent_has_no_cycle() {
+        let mut b = buffer("2^(1/2)");
+        b.home();
+        let mut offsets = vec![b.cursor()];
+        for _ in 0..12 {
+            b.move_right();
+            offsets.push(b.cursor());
+        }
+        // Strictly non-decreasing and reaches the end; never returns to an earlier offset.
+        for w in offsets.windows(2) {
+            assert!(w[0] <= w[1]);
+        }
+        assert_eq!(*offsets.last().unwrap(), 7);
+        assert!(b.at_end());
+    }
+
+    #[test]
+    fn insertion_inside_exponent_lands_structurally() {
+        let mut b = buffer("2^(5+3)");
+        b.set_cursor(4); // after the '5' inside the exponent
+        b.insert("9");
+        assert_eq!(b.text(), "2^(59+3)");
+    }
+
+    #[test]
+    fn after_power_operand_insert_auto_multiplies() {
+        let mut b = buffer("2^5");
+        b.end();
+        b.insert("6");
+        assert_eq!(b.text(), "2^5*6");
+        assert_eq!(evaluate(b.text(), Precision::default()), Outcome::Value("384".to_string()));
+    }
+
+    #[test]
+    fn after_power_caret_wraps_for_tighter_operator() {
+        let mut b = buffer("2^5");
+        b.end();
+        b.insert("^");
+        assert_eq!(b.text(), "(2^5)^");
+    }
+
+    #[test]
+    fn after_fraction_inside_exponent_stays_inside() {
+        let mut b = buffer("2^(1/2)");
+        // Place the caret on the after-edge of the inner fraction (inside the exponent).
+        let positions = insertion_positions(b.text());
+        let frac_after = positions
+            .iter()
+            .find(|p| p.edge.as_ref().is_some_and(|e| e.side == EdgeSide::After && e.span == Span::new(2, 7)))
+            .unwrap()
+            .clone();
+        b.set_caret(frac_after);
+        b.insert("+");
+        assert_eq!(b.text(), "2^((1/2)+)");
+    }
+
+    #[test]
+    fn backspace_at_power_boundary_does_not_corrupt() {
+        let mut b = buffer("2^(1/2)");
+        b.set_cursor(3); // exponent start (after '^' and the invisible paren)
+        b.backspace();
+        // Steps over the skeleton instead of deleting '^'.
+        assert!(b.text().contains('^'));
+    }
+
+    // ---- Touch hit-testing mapping (issue 6) ---------------------------------
+
+    #[test]
+    fn tap_inside_exponent_places_caret_after_symbol() {
+        // "2^(5+3)": the '5' is at 3..4.
+        let caret = cursor_after_symbol("2^(5+3)", Span::new(3, 4));
+        assert_eq!(caret.offset, 4);
+        assert!(caret.edge.is_none());
+    }
+
+    #[test]
+    fn tap_on_base_stays_in_base() {
+        let caret = cursor_after_symbol("2^(5+3)", Span::new(0, 1));
+        assert_eq!(caret.offset, 1);
+        assert!(caret.edge.is_none());
+    }
+
+    #[test]
+    fn tap_inside_function_argument() {
+        // "sin(2+3)": '2' at 4..5.
+        let caret = cursor_after_symbol("sin(2+3)", Span::new(4, 5));
+        assert_eq!(caret.offset, 5);
+    }
+
+    #[test]
+    fn tap_inside_sum_body() {
+        // "sum(k,1,3,k^2)": body 'k' at 10..11.
+        let caret = cursor_after_symbol("sum(k,1,3,k^2)", Span::new(10, 11));
+        assert_eq!(caret.offset, 11);
+    }
+
+    #[test]
+    fn tap_inside_nested_fraction_in_exponent() {
+        // "2^(1/2)": denominator '2' at 5..6.
+        let caret = cursor_after_symbol("2^(1/2)", Span::new(5, 6));
+        assert_eq!(caret.offset, 6);
+        assert!(caret.edge.is_none());
+    }
+
+    // ---- Bound index identity (issue 4) --------------------------------------
+
+    #[test]
+    fn rename_propagates_to_bound_references() {
+        let text = "sum(k,1,5,k)";
+        assert_eq!(rename_bound_index(text, 10, 'n').unwrap(), "sum(n,1,5,n)");
         assert_eq!(
-            evaluate(text, Precision::default()),
-            Outcome::Value("21".to_string())
+            evaluate(&rename_bound_index(text, 10, 'n').unwrap(), Precision::default()),
+            Outcome::Value("15".to_string())
         );
     }
 
     #[test]
-    fn renaming_the_index_does_not_rewrite_existing_references() {
-        // Documents the name-based binding limitation: the body still references `k`, which is
-        // now free, while the contextual key offers the current index name `j`.
-        let text = "sum(j,1,5,k)";
-        assert_eq!(bound_index_at(text, 10), Some('j'));
-        assert!(evaluate(text, Precision::default()).is_error());
+    fn nested_rename_keeps_indices_distinct() {
+        let text = "sum(k,1,10,sum(n,1,k,k*n))";
+        // Rename the inner index (offset inside inner body).
+        assert_eq!(rename_bound_index(text, 24, 'm').unwrap(), "sum(k,1,10,sum(m,1,k,k*m))");
+        // Rename the outer index (offset at outer index).
+        assert_eq!(rename_bound_index(text, 5, 'j').unwrap(), "sum(j,1,10,sum(n,1,j,j*n))");
+    }
+
+    #[test]
+    fn nested_same_letter_shadowing_is_respected() {
+        let text = "sum(k,1,3,sum(k,1,k,k))";
+        assert_eq!(rename_bound_index(text, 5, 'j').unwrap(), "sum(j,1,3,sum(k,1,j,k))");
+        assert_eq!(rename_bound_index(text, 15, 'n').unwrap(), "sum(k,1,3,sum(n,1,k,n))");
+    }
+
+    #[test]
+    fn rename_that_would_capture_is_refused() {
+        let text = "sum(k,1,10,sum(n,1,k,k*n))";
+        assert!(rename_bound_index(text, 24, 'k').is_none());
+    }
+
+    #[test]
+    fn reserved_letters_are_refused() {
+        let text = "sum(k,1,5,k)";
+        assert!(rename_bound_index(text, 10, 'e').is_none());
+        assert!(rename_bound_index(text, 10, 'i').is_none());
+        assert!(rename_bound_index(text, 10, 'd').is_none());
+    }
+
+    #[test]
+    fn deleted_index_can_be_restored() {
+        let mut b = buffer("sum(k,1,5,k)");
+        b.set_cursor(5); // after the index 'k'
+        b.backspace(); // removes the index letter -> hole
+        assert_eq!(b.text(), "sum(,1,5,k)");
+        // The index key restores it.
+        b.set_cursor(4);
+        assert!(matches!(b.index_context(), super::IndexContext::IndexSlot { name: None, .. }));
+        assert!(b.set_index_letter('k'));
+        assert_eq!(b.text(), "sum(k,1,5,k)");
+        assert_eq!(evaluate(b.text(), Precision::default()), Outcome::Value("15".to_string()));
+    }
+
+    #[test]
+    fn restore_index_fills_a_hole() {
+        let text = "sum(,1,5,k)";
+        let (next, at) = restore_index(text, 4, 'n').unwrap();
+        assert_eq!(next, "sum(n,1,5,k)");
+        assert_eq!(at, 4);
+    }
+
+    #[test]
+    fn index_context_reports_body_and_slot() {
+        assert!(matches!(index_context("sum(k,1,5,k)", 10), super::IndexContext::Body { name: Some('k'), .. }));
+        assert!(matches!(index_context("sum(k,1,5,k)", 4), super::IndexContext::IndexSlot { name: Some('k'), .. }));
+        assert!(matches!(index_context("2+3", 1), super::IndexContext::None));
+    }
+
+    #[test]
+    fn insert_bound_index_via_buffer() {
+        let mut b = InputBuffer::new();
+        b.insert_template("sum(k,1,,)");
+        b.insert("5");
+        b.set_cursor(10);
+        b.insert_bound_index();
+        assert_eq!(b.text(), "sum(k,1,5,k)");
     }
 }

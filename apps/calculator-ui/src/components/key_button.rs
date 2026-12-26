@@ -3,7 +3,7 @@
 //! A subtle `+` marks grouped keys. All clicks respect the per-gesture suppression flag.
 
 use crate::components::virtual_keyboard::overlay::{self, Bounds};
-use crate::state::keyboard::{ActiveOverlay, Gesture, Hold};
+use crate::state::keyboard::{ActiveOverlay, Gesture, Hold, OverlayPurpose};
 use crate::state::{KeyboardState, SessionState};
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -42,11 +42,7 @@ pub struct GroupSpec {
 impl GroupSpec {
     #[must_use]
     pub const fn new(label: &'static str, kind: KeyKind, options: &'static [GroupOption]) -> Self {
-        Self {
-            label,
-            kind,
-            options,
-        }
+        Self { label, kind, options }
     }
 }
 
@@ -56,6 +52,8 @@ pub enum KeyAction {
     InsertMath(&'static str),
     InsertE,
     Grouped(&'static GroupSpec),
+    /// The dedicated bound-index key (rendered by `calculus::IndexKey`).
+    Index,
     Backspace,
     Clear,
     ToggleSign,
@@ -74,29 +72,17 @@ pub struct KeySpec {
 impl KeySpec {
     #[must_use]
     pub const fn new(label: &'static str, kind: KeyKind, action: KeyAction) -> Self {
-        Self {
-            label,
-            kind,
-            action,
-        }
+        Self { label, kind, action }
     }
 
     #[must_use]
     pub const fn future(label: &'static str) -> Self {
-        Self {
-            label,
-            kind: KeyKind::Future,
-            action: KeyAction::Future,
-        }
+        Self { label, kind: KeyKind::Future, action: KeyAction::Future }
     }
 
     #[must_use]
     pub const fn grouped(spec: &'static GroupSpec) -> Self {
-        Self {
-            label: spec.label,
-            kind: spec.kind,
-            action: KeyAction::Grouped(spec),
-        }
+        Self { label: spec.label, kind: spec.kind, action: KeyAction::Grouped(spec) }
     }
 }
 
@@ -121,7 +107,7 @@ fn dispatch(mut session: SessionState, action: KeyAction) {
         KeyAction::ToggleSign => session.toggle_sign(),
         KeyAction::Evaluate => session.submit(),
         KeyAction::DeleteForward => session.delete_forward(),
-        KeyAction::Grouped(_) | KeyAction::Future => {}
+        KeyAction::Grouped(_) | KeyAction::Index | KeyAction::Future => {}
     }
 }
 
@@ -145,6 +131,9 @@ pub fn KeyButton(spec: KeySpec) -> Element {
 
     if let KeyAction::Grouped(group) = spec.action {
         return rsx! { GroupedKey { spec, group } };
+    }
+    if spec.action == KeyAction::Index {
+        return rsx! { crate::components::virtual_keyboard::calculus::IndexKey {} };
     }
 
     rsx! {
@@ -177,24 +166,27 @@ fn GroupedKey(spec: KeySpec, group: &'static GroupSpec) -> Element {
             },
             onpointerdown: move |event| {
                 let pid = event.pointer_id();
-                keyboard.hold.set(Some(Hold {
-                    spec: group,
-                    pointer_id: pid,
-                }));
+                keyboard.hold.set(Some(Hold { spec: group, pointer_id: pid }));
                 spawn(async move {
                     tokio::time::sleep(Duration::from_millis(overlay::HOLD_MS)).await;
                     let Some(hold) = (keyboard.hold)() else { return };
                     if hold.pointer_id != pid {
                         return;
                     }
-                    // Only a still-pending press can become a long-press; a locked swipe cannot.
                     if !matches!(
                         (keyboard.gesture)(),
                         Gesture::Pending { pointer_id, .. } if pointer_id == pid
                     ) {
                         return;
                     }
-                    open_overlay_measured(keyboard, group, (node)(), pid).await;
+                    open_overlay_measured(
+                        keyboard,
+                        group,
+                        (node)(),
+                        pid,
+                        OverlayPurpose::InsertTemplate,
+                    )
+                    .await;
                 });
             },
             onclick: move |_| {
@@ -215,8 +207,7 @@ fn GroupedKey(spec: KeySpec, group: &'static GroupSpec) -> Element {
     }
 }
 
-/// Measure the viewport fresh (falling back to the last known rectangle), so the overlay is
-/// clamped to the actual visible area even after rotation or a mobile URL-bar resize.
+/// Measure the viewport fresh (falling back to the last known rectangle).
 async fn measure_viewport(mut keyboard: KeyboardState) -> Bounds {
     if let Some(root) = (keyboard.root_node)()
         && let Ok(rect) = root.get_client_rect().await
@@ -233,8 +224,7 @@ async fn measure_viewport(mut keyboard: KeyboardState) -> Bounds {
     (keyboard.viewport)()
 }
 
-/// A conservative anchor used only if the button rectangle cannot be measured (e.g. keyboard
-/// accessibility before mount): a key-sized box in the lower-middle of the viewport.
+/// A conservative anchor used only if the button rectangle cannot be measured.
 fn fallback_button(viewport: Bounds) -> Bounds {
     Bounds {
         x: viewport.x + viewport.w / 2.0 - overlay::CELL / 2.0,
@@ -244,12 +234,14 @@ fn fallback_button(viewport: Bounds) -> Bounds {
     }
 }
 
-/// Measure the button and viewport, then open the overlay anchored to the button.
-async fn open_overlay_measured(
+/// Measure the button and viewport, then open the overlay anchored to the button. Shared by the
+/// grouped keys and the dedicated index key.
+pub(crate) async fn open_overlay_measured(
     mut keyboard: KeyboardState,
     group: &'static GroupSpec,
     node: Option<Rc<MountedData>>,
     pointer_id: i32,
+    purpose: OverlayPurpose,
 ) {
     let viewport = measure_viewport(keyboard).await;
     let button = if let Some(data) = node
@@ -270,11 +262,11 @@ async fn open_overlay_measured(
         layout,
         selected: Some(0),
         pointer_id,
+        purpose,
     });
 }
 
-/// Keyboard accessibility for grouped keys: Enter/Space inserts the primary (or commits the
-/// highlighted option), Arrow keys open/cycle the overlay, Escape closes it.
+/// Keyboard accessibility for grouped keys.
 fn grouped_keydown(
     event: Event<KeyboardData>,
     mut keyboard: KeyboardState,
@@ -301,18 +293,20 @@ fn grouped_keydown(
     match key {
         Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
             event.prevent_default();
-            let delta = if key == Key::ArrowUp || key == Key::ArrowLeft {
-                -1
-            } else {
-                1
-            };
+            let delta = if key == Key::ArrowUp || key == Key::ArrowLeft { -1 } else { 1 };
             if let Some(mut active) = (keyboard.overlay)() {
                 let current = active.selected.unwrap_or(0) as isize;
                 let next = (current + delta).rem_euclid(count as isize) as usize;
                 active.selected = Some(next);
                 keyboard.overlay.set(Some(active));
             } else {
-                spawn(open_overlay_measured(keyboard, group, (node)(), -1));
+                spawn(open_overlay_measured(
+                    keyboard,
+                    group,
+                    (node)(),
+                    -1,
+                    OverlayPurpose::InsertTemplate,
+                ));
             }
         }
         Key::Escape => {
