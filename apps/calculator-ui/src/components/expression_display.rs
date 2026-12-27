@@ -1,259 +1,187 @@
-//! Renders a `Notation` tree. Editing taps map to cursor positions through the session; history
-//! rows render passively. Structured operators are laid out from their `StructKind`; their
-//! editable slots reuse the same notation renderer, so arguments are full expressions.
+//! Renders a `Notation` tree as a thin SVG projection of the shared mathematical layout
+//! (`crate::math_layout`). The engine owns every position: glyph baselines, fraction bars,
+//! slot outlines, the caret rectangle and the hit-region tree all come from one geometry, so
+//! rendering, cursor placement and touch hit-testing cannot disagree.
 //!
-//! Every tap handler stops propagation: without this, the ancestor slot/structure/line handlers
-//! would run after the leaf and overwrite the caret, sending taps inside nested structures to the
-//! wrong (outer) position. The leaf's source span is the geometry-independent hit target; the
-//! application layer maps it to the structural cursor position immediately after the symbol.
+//! SVG is used because `<text y>` places the alphabetic baseline exactly at the computed
+//! coordinate on every platform and font, and the whole canvas scales with CSS `font-size`
+//! (the existing 22px editor / 18px history / small-screen rules keep working unchanged).
 //!
-//! Empty structural slots (an empty fraction part, function argument, bound, or summation/product
-//! body) are still editable locations: they render a stable, layout-derived insertion box whose
-//! tap places the caret at the slot's insertion offset, so an empty body can be selected and
-//! remains selectable after its contents are deleted.
+//! Taps: all children are `pointer-events: none`; a single handler on the canvas converts the
+//! client point into layout units through the measured element rect and hit-tests the shared
+//! region tree. `AfterSymbol` goes through the application layer's `cursor_after_symbol` (the
+//! documented tap-after-target rule, including structure edges); empty slots and slot
+//! backgrounds map to plain insertion offsets. The handler stops propagation so the line's
+//! fallback (caret to end) only fires on truly empty line area. Passive history renders have
+//! no handlers at all, so taps bubble to the recall button.
+//!
+//! The caret is a rect from `layout.caret`; an effect keeps it scrolled into view with the
+//! same `scroll_to_with_options` pattern the history uses (Nearest = no movement when already
+//! visible). Caret movement never changes any layout measurement.
+//!
+//! The empty-editor placeholder is rendered through the same engine (`placeholder_layout`) so
+//! its height and top gap are identical to a real expression's — typing the first character
+//! never shifts the line vertically.
 
+use crate::math_layout::{self, Draw, HitAction};
 use crate::state::SessionState;
-use calc_application::{Notation, StructKind, TokenClass, span_of};
+use calc_application::{Notation, TokenClass};
 use dioxus::prelude::*;
+use std::rc::Rc;
 
-fn class_name(class: TokenClass) -> &'static str {
+fn class_name(class: Option<TokenClass>) -> &'static str {
     match class {
-        TokenClass::Number => "tok-number",
-        TokenClass::Operator => "tok-operator",
-        TokenClass::Paren => "tok-paren",
-        TokenClass::Whitespace => "tok-space",
-        TokenClass::Invalid => "tok-invalid",
-        TokenClass::Constant => "tok-constant",
-        TokenClass::Function => "tok-function",
-        TokenClass::Variable => "tok-variable",
+        Some(TokenClass::Number) => "tok-number",
+        Some(TokenClass::Operator) => "tok-operator",
+        Some(TokenClass::Paren) => "tok-paren",
+        Some(TokenClass::Whitespace) => "tok-space",
+        Some(TokenClass::Invalid) => "tok-invalid",
+        Some(TokenClass::Constant) => "tok-constant",
+        Some(TokenClass::Function) => "tok-function",
+        Some(TokenClass::Variable) => "tok-variable",
+        None => "",
     }
 }
 
-/// Whether a notation subtree has no visible symbols (an empty editable slot). Such slots still
-/// expose insertion geometry so they can be tapped.
-fn is_empty_notation(node: &Notation) -> bool {
-    match node {
-        Notation::Text { text, .. } => text.is_empty(),
-        Notation::Row(parts) => parts.iter().all(is_empty_notation),
-        Notation::Caret => true,
-        _ => false,
-    }
+/// Stable, rounded attribute values: identical geometry always produces identical strings,
+/// so caret movement never even touches unrelated DOM attributes.
+fn fmt(value: f64) -> String {
+    let value = if value.abs() < 0.0005 { 0.0 } else { value };
+    format!("{value:.3}")
 }
 
-/// Top-level display entry. `editable` enables tap-to-place-caret.
+/// Top-level display entry. `editable` enables tap-to-place-caret and caret scrolling.
+/// `placeholder` renders the dim empty-editor "0" through the same layout metrics.
 #[component]
-pub fn ExpressionDisplay(node: Notation, editable: bool) -> Element {
-    rsx! {
-        span { class: "math-row",
-            NotationNode { node, editable }
-        }
-    }
-}
-
-#[component]
-fn NotationNode(node: Notation, editable: bool) -> Element {
+pub fn ExpressionDisplay(node: Notation, editable: bool, placeholder: Option<bool>) -> Element {
     let mut session = use_context::<SessionState>();
-    match node {
-        Notation::Text { text, class, span, .. } => {
-            let cls = class_name(class);
-            if text.is_empty() {
-                rsx! {
-                    span {
-                        class: "math-slot is-empty {cls}",
-                        onclick: move |event| {
-                            event.stop_propagation();
-                            if editable {
-                                session.set_cursor(span.start);
-                            }
-                        },
-                    }
-                }
-            } else {
-                rsx! {
-                    span {
-                        class: "tok {cls}",
-                        onclick: move |event| {
-                            event.stop_propagation();
-                            if editable {
-                                let caret = session.cursor_after_symbol(span);
-                                session.set_caret(caret);
-                            }
-                        },
-                        "{text}"
-                    }
-                }
-            }
+    let is_placeholder = placeholder.unwrap_or(false);
+    let layout = if is_placeholder {
+        math_layout::placeholder_layout()
+    } else {
+        math_layout::layout_notation(&node)
+    };
+    let mut surface = use_signal(|| None::<Rc<MountedData>>);
+    let mut caret_node = use_signal(|| None::<Rc<MountedData>>);
+
+    // Keep the caret visible while navigating tall/wide structures. Subscribes to the buffer
+    // (via session.caret()) and to the caret's mount; `Nearest` scrolls only when needed.
+    use_effect(move || {
+        if !editable {
+            return;
         }
-        Notation::Row(parts) => rsx! {
-            for (index , child) in parts.into_iter().enumerate() {
-                NotationNode { key: "{index}", node: child, editable }
-            }
-        },
-        Notation::Fraction { numerator, denominator, span, .. } => {
-            let num_end = span_of(&numerator).map_or(span.end, |s| s.end);
-            let den_end = span_of(&denominator).map_or(span.end, |s| s.end);
-            rsx! {
-                span {
-                    class: "math-frac",
-                    onclick: move |event| {
-                        event.stop_propagation();
-                        if editable {
+        let _ = session.caret();
+        if let Some(node) = caret_node() {
+            spawn(async move {
+                let _ = node
+                    .scroll_to_with_options(ScrollToOptions {
+                        behavior: ScrollBehavior::Smooth,
+                        vertical: ScrollLogicalPosition::Nearest,
+                        horizontal: ScrollLogicalPosition::Nearest,
+                    })
+                    .await;
+            });
+        }
+    });
+
+    let width = fmt(layout.width);
+    let height = fmt(layout.height());
+    let view_box = format!("0 0 {width} {height}");
+    let style = format!("width: {width}em; height: {height}em;");
+    let tap_layout = layout.clone();
+
+    let key = "caret";
+    rsx! {
+        svg {
+            class: "math-row math-canvas",
+            "viewBox": "{view_box}",
+            style: "{style}",
+            onmounted: move |event| surface.set(Some(event.data())),
+            onclick: move |event| {
+                if !editable {
+                    return;
+                }
+                event.stop_propagation();
+                let point = event.client_coordinates();
+                let mounted = (*surface.peek()).clone();
+                let Some(mounted) = mounted else { return };
+                let layout = tap_layout.clone();
+                spawn(async move {
+                    let Ok(rect) = mounted.get_client_rect().await else { return };
+                    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                        return;
+                    }
+                    let x = (point.x - rect.origin.x) * layout.width / rect.size.width;
+                    let y = (point.y - rect.origin.y) * layout.height() / rect.size.height;
+                    match layout.hit_test(x, y) {
+                        HitAction::AfterSymbol(span) => {
                             let caret = session.cursor_after_symbol(span);
                             session.set_caret(caret);
                         }
-                    },
-                    span {
-                        class: "math-frac-num",
-                        onclick: move |event| {
-                            event.stop_propagation();
-                            if editable {
-                                session.set_cursor(num_end);
-                            }
-                        },
-                        NotationNode { node: *numerator, editable }
+                        HitAction::Offset(offset) => session.set_cursor(offset),
                     }
-                    span { class: "math-frac-bar" }
-                    span {
-                        class: "math-frac-den",
-                        onclick: move |event| {
-                            event.stop_propagation();
-                            if editable {
-                                session.set_cursor(den_end);
-                            }
-                        },
-                        NotationNode { node: *denominator, editable }
-                    }
-                }
-            }
-        }
-        Notation::Structured { kind, slots, span } => rsx! {
-            StructuredNode { kind, slots, span, editable }
-        },
-        Notation::Caret => rsx! { span { class: "caret" } },
-    }
-}
-
-#[component]
-fn SlotRegion(slot: Notation, editable: bool) -> Element {
-    let mut session = use_context::<SessionState>();
-    let empty = is_empty_notation(&slot);
-    let region = span_of(&slot);
-    let start = region.map_or(0, |s| s.start);
-    let end = region.map_or(0, |s| s.end);
-    let class = if empty { "math-slot is-empty" } else { "math-slot" };
-    rsx! {
-        span {
-            class: "{class}",
-            onclick: move |event| {
-                event.stop_propagation();
-                if editable {
-                    // An empty slot is entered at its insertion point; a filled slot places the
-                    // caret at its end (the leaf handlers refine this for symbol taps).
-                    session.set_cursor(if empty { start } else { end });
-                }
+                });
             },
-            NotationNode { node: slot, editable }
+            for (index, draw) in layout.draws.iter().enumerate() {
+                DrawNode { key: "{index}", draw: draw.clone(), dim: is_placeholder }
+            }
+            if let Some(caret) = layout.caret {
+                rect {
+                    key: "{key}",
+                    class: "math-caret",
+                    "x": "{fmt(caret.x)}",
+                    "y": "{fmt(caret.y)}",
+                    "width": "{fmt(caret.width)}",
+                    "height": "{fmt(caret.height)}",
+                    "rx": "0.04",
+                    onmounted: move |event| caret_node.set(Some(event.data())),
+                }
+            }
         }
     }
 }
 
+/// One display-list item. The engine has already resolved every coordinate; this component
+/// only projects it onto SVG. `dim` recolours glyphs for the empty-editor placeholder.
 #[component]
-fn StructuredNode(
-    kind: StructKind,
-    slots: Vec<Notation>,
-    span: calc_application::Span,
-    editable: bool,
-) -> Element {
-    let mut session = use_context::<SessionState>();
-    let slot = |i: usize| slots.get(i).cloned().unwrap_or(Notation::Caret);
-    let has_order = slots.len() >= 3;
-    let container_tap = move |event: Event<MouseData>| {
-        event.stop_propagation();
-        if editable {
-            let caret = session.cursor_after_symbol(span);
-            session.set_caret(caret);
-        }
-    };
-
-    match kind {
-        StructKind::Call(function) => {
-            let arg = slot(0);
+fn DrawNode(draw: Draw, dim: bool) -> Element {
+    match draw {
+        Draw::Glyph(glyph) => {
+            let class = if dim { "math-placeholder" } else { class_name(glyph.class) };
+            let transform = format!(
+                "translate({} {}) scale(1 {})",
+                fmt(glyph.x_center),
+                fmt(glyph.baseline),
+                fmt(glyph.stretch)
+            );
             rsx! {
-                span { class: "math-call", onclick: container_tap,
-                    span { class: "tok tok-function", "{function.glyph()}" }
-                    span { class: "tok tok-paren", "(" }
-                    SlotRegion { slot: arg, editable }
-                    span { class: "tok tok-paren", ")" }
+                text {
+                    class: "{class}",
+                    "font-size": "{fmt(glyph.size)}",
+                    "text-anchor": "middle",
+                    "transform": "{transform}",
+                    "{glyph.text}"
                 }
             }
         }
-        StructKind::Power => {
-            let base = slot(0);
-            let exponent = slot(1);
-            rsx! {
-                span { class: "math-power", onclick: container_tap,
-                    SlotRegion { slot: base, editable }
-                    span { class: "math-sup", SlotRegion { slot: exponent, editable } }
-                }
+        Draw::Bar(rect) => rsx! {
+            rect {
+                class: "math-bar",
+                "x": "{fmt(rect.x)}",
+                "y": "{fmt(rect.y)}",
+                "width": "{fmt(rect.width)}",
+                "height": "{fmt(rect.height)}",
             }
-        }
-        StructKind::Sum | StructKind::Prod => {
-            let index = slot(0);
-            let lower = slot(1);
-            let upper = slot(2);
-            let body = slot(3);
-            let symbol = if kind == StructKind::Sum { "\u{2211}" } else { "\u{220f}" };
-            rsx! {
-                span { class: "math-bigop", onclick: container_tap,
-                    span { class: "math-bigop-scripts",
-                        span { class: "math-bigop-upper", SlotRegion { slot: upper, editable } }
-                        span { class: "math-bigop-sym", "{symbol}" }
-                        span { class: "math-bigop-lower",
-                            SlotRegion { slot: index, editable }
-                            span { class: "tok tok-operator", "=" }
-                            SlotRegion { slot: lower, editable }
-                        }
-                    }
-                    span { class: "math-bigop-body", SlotRegion { slot: body, editable } }
-                }
+        },
+        Draw::SlotOutline(rect) => rsx! {
+            rect {
+                class: "math-slot-outline",
+                "x": "{fmt(rect.x)}",
+                "y": "{fmt(rect.y)}",
+                "width": "{fmt(rect.width)}",
+                "height": "{fmt(rect.height)}",
+                "rx": "0.1",
             }
-        }
-        StructKind::Derivative { partial } => {
-            let variable = slot(0);
-            let (order, operand) = if has_order { (Some(slot(1)), slot(2)) } else { (None, slot(1)) };
-            let d = if partial { "\u{2202}" } else { "d" };
-            rsx! {
-                span { class: "math-deriv", onclick: container_tap,
-                    span { class: "math-frac",
-                        span { class: "math-frac-num",
-                            span { class: "tok tok-function", "{d}" }
-                            if let Some(order) = order.clone() {
-                                span { class: "math-sup", SlotRegion { slot: order, editable } }
-                            }
-                        }
-                        span { class: "math-frac-bar" }
-                        span { class: "math-frac-den",
-                            span { class: "tok tok-function", "{d}" }
-                            SlotRegion { slot: variable, editable }
-                            if let Some(order) = order {
-                                span { class: "math-sup", SlotRegion { slot: order, editable } }
-                            }
-                        }
-                    }
-                    span { class: "tok tok-paren", "(" }
-                    SlotRegion { slot: operand, editable }
-                    span { class: "tok tok-paren", ")" }
-                }
-            }
-        }
-        StructKind::Differential => {
-            let variable = slot(0);
-            rsx! {
-                span { class: "math-diff", onclick: container_tap,
-                    span { class: "tok tok-function", "d" }
-                    SlotRegion { slot: variable, editable }
-                }
-            }
-        }
+        },
     }
 }

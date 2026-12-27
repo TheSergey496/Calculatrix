@@ -5,11 +5,15 @@
 
 mod app;
 mod components;
+mod math_layout;
 mod platform;
 mod screens;
 mod settings;
 mod state;
 mod themes;
+
+#[cfg(test)]
+mod math_layout_tests;
 
 fn main() {
     dioxus::launch(app::App);

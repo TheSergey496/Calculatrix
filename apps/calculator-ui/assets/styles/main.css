@@ -121,10 +121,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 .history-recall {
     font: inherit; text-align: right; background: transparent; border: 0; padding: 2px 4px;
     border-radius: 8px; color: var(--text-dim); cursor: pointer; max-width: 100%;
+    overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--thumb) var(--track);
 }
 .history-recall:hover { background: var(--surface-2); color: var(--text); }
 .history-recall:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .history-recall:active { background: var(--surface-3); }
+/* Right-align the math canvas when it fits; scroll it when it does not. */
+.history-recall .math-canvas { margin-left: auto; }
 
 .history-outcome {
     display: flex; align-items: baseline; gap: 8px; max-width: 100%; width: 100%;
@@ -146,31 +149,44 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 
 .history-anchor { height: 1px; flex: 0 0 auto; }
 
-/* ---- expression rendering ------------------------------------------------ */
+/* ---- expression rendering ------------------------------------------------
+   All mathematical geometry (baselines, fraction bars, exponent raises, limit
+   stacking, delimiter sizing, caret and hit regions) is computed by the shared
+   layout engine in `src/math_layout.rs` and rendered as one SVG canvas whose
+   user units are em. CSS only provides typography, colour and scaling — there
+   are deliberately no per-structure vertical offsets here.
 
-.math-row {
-    display: inline; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
-    font-family: var(--font-math); font-size: 18px; line-height: 1.6;
-}
-.math-group { display: inline; }
-.math-atom { display: inline; }
-.math-atom.is-tappable { cursor: text; border-radius: 4px; }
-.math-atom.is-tappable:hover { background: var(--surface-3); }
-.tok-number { color: var(--number); }
-.tok-operator { color: var(--operator); padding: 0 1px; }
-.tok-paren { color: var(--paren); }
-.tok-invalid { color: var(--invalid); text-decoration: underline wavy var(--invalid); }
-.tok-space { white-space: pre; }
+   The default ink colour lives on the canvas root and is *inherited* by the
+   glyphs, so per-token classes (and the dim placeholder) override it cleanly
+   instead of being outranked by a `.math-canvas text` fill rule. */
 
-.math-frac {
-    display: inline-flex; flex-direction: column; align-items: center;
-    vertical-align: middle; margin: 0 3px; max-width: 100%; line-height: 1.2;
+.math-row { font-family: var(--font-math); font-size: 18px; }
+
+svg.math-canvas { display: block; overflow: visible; fill: var(--text); }
+.math-canvas text {
+    user-select: none;
+    -webkit-user-select: none;
+    pointer-events: none;
 }
-.math-frac-num, .math-frac-den {
-    display: block; padding: 2px 8px; min-width: 1ch; min-height: 1.2em; text-align: center;
-    white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; line-height: 1.2;
+.math-canvas rect { pointer-events: none; }
+
+.tok-number { color: var(--number); fill: var(--number); }
+.tok-operator { color: var(--operator); fill: var(--operator); }
+.tok-paren { color: var(--paren); fill: var(--paren); }
+.tok-invalid { color: var(--invalid); fill: var(--invalid); text-decoration: underline; }
+.tok-constant { color: var(--accent); fill: var(--accent); }
+.tok-function { color: var(--function); fill: var(--function); font-style: italic; }
+.tok-variable { color: var(--variable); fill: var(--variable); font-style: italic; }
+
+.math-placeholder { fill: var(--text-dim); }
+.math-bar { fill: var(--text); }
+.math-slot-outline {
+    fill: none;
+    stroke: var(--slot-outline);
+    stroke-width: 0.05;
+    stroke-dasharray: 0.14 0.1;
 }
-.math-frac-bar { display: block; width: 100%; min-width: 1ch; height: 1px; margin: 2px 0; background: currentColor; }
+.math-caret { fill: var(--accent); animation: caret-blink 1.1s steps(1) infinite; }
 
 /* ---- current expression -------------------------------------------------- */
 
@@ -183,24 +199,26 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
     display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim);
 }
+/* The line grows with the layout's reported ascent/descent; beyond the cap it scrolls
+   (the existing overflow architecture) instead of compressing the mathematics or eating
+   the keyboard's half of the split. A plain line and the empty placeholder are both 1.6em
+   tall (the layout's ROOT_PAD matches this line-height), so the gap above the expression is
+   identical whether empty or typed. */
 .current-line {
     display: block; min-height: 30px; cursor: text;
     font-family: var(--font-math); font-size: 22px; line-height: 1.6;
+    max-height: 34vh; max-height: 34dvh;
+    overflow-x: auto; overflow-y: auto;
+    overscroll-behavior: contain; touch-action: pan-x pan-y;
+    scrollbar-width: thin; scrollbar-color: var(--thumb) var(--track);
+}
+.current-line::-webkit-scrollbar { width: 10px; height: 10px; }
+.current-line::-webkit-scrollbar-track { background: var(--track); border-radius: 999px; }
+.current-line::-webkit-scrollbar-thumb {
+    background: var(--thumb); border-radius: 999px; border: 2px solid var(--track);
 }
 .current-line .math-row { font-size: 22px; }
-.current-placeholder { color: var(--text-dim); }
-
-/* The caret is layout-neutral: a zero-size inline anchor on the text baseline whose visible bar
-   is drawn by an absolutely-positioned pseudo-element. It therefore never changes line-box
-   height or width, so moving the caret cannot shift a fraction (including inside exponents),
-   and it always sits on the surrounding parent baseline (e.g. after a summation/product). */
-.caret {
-    display: inline-block; width: 0; height: 0; vertical-align: baseline; position: relative;
-}
-.caret::after {
-    content: ""; position: absolute; left: -1px; bottom: -0.25em; width: 2px; height: 1.25em;
-    background: var(--accent); border-radius: 1px; animation: caret-blink 1.1s steps(1) infinite;
-}
+.current-line .math-canvas { cursor: text; }
 .current-error { margin-top: 4px; color: var(--danger); font-size: 13px; }
 
 @keyframes caret-blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
@@ -317,78 +335,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: #0b0f14; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .caret, .caret::after, .keyboard-panel, .keyboard-track { animation: none; }
+    .math-caret, .keyboard-panel, .keyboard-track { animation: none; }
     .key, .cursor-key, .keyboard-panel, .keyboard-track { transition: none; }
 }
-
-/* Phase Two additions: structured notation, grouped-key overlays, new token classes. */
-
-.tok-constant { color: var(--accent); }
-.tok-function { color: var(--function); font-style: italic; }
-.tok-variable { color: var(--variable); font-style: italic; }
-
-.tok { user-select: none; }
-
-.math-slot {
-    display: inline-flex;
-    align-items: center;
-    min-width: 0.6em;
-    min-height: 1em;
-    border-radius: 4px;
-    cursor: text;
-}
-.math-slot:empty {
-    outline: 1px dashed var(--slot-outline);
-    outline-offset: 1px;
-}
-/* An empty structural slot is a real, tappable insertion location with layout-derived size. */
-.math-slot.is-empty {
-    min-width: 1.2ch;
-    min-height: 1.2em;
-    outline: 1px dashed var(--slot-outline);
-    outline-offset: 1px;
-}
-
-.math-call { display: inline-flex; align-items: center; }
-
-/* Power: base with a raised exponent. The superscript is an inline-block raised with
-   vertical-align (a layout-affecting offset), so the surrounding line box grows to fit it.
-   The exponent establishes its own layout context; fractions inside it size themselves
-   relative to it, independent of the (layout-neutral) caret. */
-.math-power { display: inline-block; }
-.math-sup {
-    display: inline-block;
-    font-size: 0.72em;
-    line-height: 1.2;
-    vertical-align: 0.6em;
-    padding: 0 1px;
-}
-
-/* Summation / product: stacked limits beside the body. The scripts are balanced around the
-   symbol with em-based gaps so the lower bound never touches the symbol at any font size. */
-.math-bigop { display: inline-flex; align-items: center; gap: 0.15em; vertical-align: middle; }
-.math-bigop-scripts {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    line-height: 1;
-}
-.math-bigop-sym { font-size: 1.5em; line-height: 1; }
-.math-bigop-upper, .math-bigop-lower {
-    font-size: 0.65em;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.1em;
-    line-height: 1.1;
-}
-.math-bigop-upper { margin-bottom: 0.18em; }
-.math-bigop-lower { margin-top: 0.18em; }
-.math-bigop-body { display: inline-flex; align-items: center; }
-.math-bigop-body .math-slot.is-empty { min-width: 1.6ch; min-height: 1.4em; }
-
-.math-deriv { display: inline-flex; align-items: center; gap: 0.1em; }
-.math-diff { display: inline-flex; align-items: center; }
 
 /* Grouped key: subtle plus indicator in the top-right corner. */
 .key.is-grouped { position: relative; }

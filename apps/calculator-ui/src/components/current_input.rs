@@ -5,6 +5,7 @@
 use crate::components::expression_display::ExpressionDisplay;
 use crate::platform::HAS_PHYSICAL_KEYBOARD;
 use crate::state::SessionState;
+use calc_application::Notation;
 use dioxus::prelude::*;
 
 #[component]
@@ -32,12 +33,17 @@ pub fn CurrentInput() -> Element {
             }
             div {
                 class: "current-line",
-                // Only fires when the tap lands on empty line area: every expression handler
+                // Only fires when the tap lands on empty line area: the expression canvas
                 // stops propagation, so symbol taps keep their structural caret position.
                 onclick: move |_| session.end(),
                 if empty {
-                    span { class: "current-placeholder", "0" }
-                    span { class: "caret" }
+                    // The placeholder uses the same layout metrics as a real expression, so
+                    // the line's height and top gap do not change on the first keystroke.
+                    ExpressionDisplay {
+                        node: Notation::Row(vec![]),
+                        editable: true,
+                        placeholder: Some(true),
+                    }
                 } else {
                     ExpressionDisplay { node, editable: true }
                 }
