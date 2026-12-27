@@ -379,3 +379,68 @@ fn sin_pi_is_zero_without_zeroing_tiny_values() {
     assert_ne!(text, "0");
     assert!(text.contains('e'));
 }
+
+// ---- Canonical cursor sequence: the reported preceded-fraction trap ----------
+
+/// Full traversal over the public API exactly as the UI consumes it: unique identities,
+/// document order, every stop visited once forwards, both ends reached, exact reversal.
+fn assert_full_public_traversal(text: &str) {
+    let positions = insertion_positions(text);
+    let unique: std::collections::HashSet<_> = positions.iter().collect();
+    assert_eq!(unique.len(), positions.len(), "{text}: duplicate logical positions");
+    for w in positions.windows(2) {
+        assert!(w[0].offset <= w[1].offset, "{text}: offsets not monotonic");
+    }
+    let mut b = buffer(text);
+    b.home();
+    let mut forward = vec![b.caret()];
+    for _ in 1..positions.len() {
+        b.move_right();
+        forward.push(b.caret());
+    }
+    assert_eq!(forward, positions, "{text}: forward traversal");
+    assert!(b.at_end(), "{text}: end reached");
+    let mut backward = vec![b.caret()];
+    for _ in 1..positions.len() {
+        b.move_left();
+        backward.push(b.caret());
+    }
+    let mut reversed = forward.clone();
+    reversed.reverse();
+    assert_eq!(backward, reversed, "{text}: exact reversal");
+    assert!(b.at_start(), "{text}: start reached");
+}
+
+#[test]
+fn essential_regression_corpus_public_api() {
+    for text in [
+        "1/2 + 1",
+        "1 + 1/2 + 1",
+        "1 + (1/2) + 1",
+        "3 * (1/2) + 4",
+        "(1/2) * (3/4) + 1",
+        "2^(1/2) + 1",
+        "2^(1/(3+4)) + 1",
+        "sin(1/2) + 1",
+        "sum(k,1,3,1/2) + 1",
+        "1 + (1/(2+3))/(4/5) + 1",
+    ] {
+        assert_full_public_traversal(text);
+    }
+}
+
+#[test]
+fn preceded_fraction_right_navigation_reaches_the_tail() {
+    let text = "1 + 1/2 + 1";
+    let positions = insertion_positions(text);
+    let mut b = buffer(text);
+    b.home();
+    let mut seen: std::collections::HashSet<Cursor> = std::collections::HashSet::new();
+    assert!(seen.insert(b.caret()));
+    for _ in 1..positions.len() {
+        b.move_right();
+        assert!(seen.insert(b.caret()), "cycle: revisited {:?}", b.caret());
+    }
+    assert_eq!(b.caret(), *positions.last().unwrap());
+    assert_eq!(b.cursor(), text.len());
+}
