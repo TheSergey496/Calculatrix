@@ -6,6 +6,11 @@
 //! would run after the leaf and overwrite the caret, sending taps inside nested structures to the
 //! wrong (outer) position. The leaf's source span is the geometry-independent hit target; the
 //! application layer maps it to the structural cursor position immediately after the symbol.
+//!
+//! Empty structural slots (an empty fraction part, function argument, bound, or summation/product
+//! body) are still editable locations: they render a stable, layout-derived insertion box whose
+//! tap places the caret at the slot's insertion offset, so an empty body can be selected and
+//! remains selectable after its contents are deleted.
 
 use crate::state::SessionState;
 use calc_application::{Notation, StructKind, TokenClass, span_of};
@@ -21,6 +26,17 @@ fn class_name(class: TokenClass) -> &'static str {
         TokenClass::Constant => "tok-constant",
         TokenClass::Function => "tok-function",
         TokenClass::Variable => "tok-variable",
+    }
+}
+
+/// Whether a notation subtree has no visible symbols (an empty editable slot). Such slots still
+/// expose insertion geometry so they can be tapped.
+fn is_empty_notation(node: &Notation) -> bool {
+    match node {
+        Notation::Text { text, .. } => text.is_empty(),
+        Notation::Row(parts) => parts.iter().all(is_empty_notation),
+        Notation::Caret => true,
+        _ => false,
     }
 }
 
@@ -43,7 +59,7 @@ fn NotationNode(node: Notation, editable: bool) -> Element {
             if text.is_empty() {
                 rsx! {
                     span {
-                        class: "math-slot {cls}",
+                        class: "math-slot is-empty {cls}",
                         onclick: move |event| {
                             event.stop_propagation();
                             if editable {
@@ -120,14 +136,20 @@ fn NotationNode(node: Notation, editable: bool) -> Element {
 #[component]
 fn SlotRegion(slot: Notation, editable: bool) -> Element {
     let mut session = use_context::<SessionState>();
-    let end = span_of(&slot).map_or(0, |s| s.end);
+    let empty = is_empty_notation(&slot);
+    let region = span_of(&slot);
+    let start = region.map_or(0, |s| s.start);
+    let end = region.map_or(0, |s| s.end);
+    let class = if empty { "math-slot is-empty" } else { "math-slot" };
     rsx! {
         span {
-            class: "math-slot",
+            class: "{class}",
             onclick: move |event| {
                 event.stop_propagation();
                 if editable {
-                    session.set_cursor(end);
+                    // An empty slot is entered at its insertion point; a filled slot places the
+                    // caret at its end (the leaf handlers refine this for symbol taps).
+                    session.set_cursor(if empty { start } else { end });
                 }
             },
             NotationNode { node: slot, editable }

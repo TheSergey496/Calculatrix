@@ -6,21 +6,29 @@ use crate::components::virtual_keyboard::gesture_handler::{KeyboardMode, mode_fo
 use crate::components::virtual_keyboard::matrices::MatricesKeys;
 use crate::components::virtual_keyboard::overlay::{self, Bounds};
 use crate::components::virtual_keyboard::shared_row::SharedRow;
-use crate::state::keyboard::{ActiveOverlay, OverlayPurpose};
-use crate::state::{KeyboardState, SessionState};
+use crate::state::keyboard::{ActiveOverlay, SETTLE_MS};
+use crate::state::KeyboardState;
 use dioxus::prelude::*;
 
 /// The keyboard is a physically draggable panel. While a drag is active the track translates by
-/// the actual finger displacement and the adjacent panel is revealed progressively; on release
-/// the track settles to the commit extent (then swaps mode) or back to the origin. The shared
-/// editing row sits outside the animated viewport, so it stays put in every mode.
+/// the finger's progress and the adjacent panel is revealed progressively; on release the track
+/// settles to a full extent (then swaps mode) or back to the origin. The shared editing row sits
+/// outside the animated viewport, so it stays put in every mode.
 ///
-/// Grouped-key overlays take priority over swipe: while an overlay is open the surface routes
-/// pointer move/up to option selection instead of mode navigation.
+/// The transform is expressed in **percent of the track's own box**, and the adjacent panel is
+/// parked exactly one extent off-screen, so full progress lands it pixel-exactly on the current
+/// panel's resting rect at any viewport size — the mode swap is then visually a no-op.
+///
+/// The track always declares a transform transition: `0ms` while dragging/idle (instant finger
+/// tracking) and `SETTLE_MS` while settling. Keeping the property present means the settle
+/// animates from the exact painted position, and its own `transitionend` completes the swap.
+///
+/// The drag's move/up/cancel handlers are mounted on the full-viewport app root (see `App`), so a
+/// gesture keeps receiving events while the finger crosses the keyboard boundary. This surface
+/// only starts the gesture. Grouped-key overlays take priority over swipe.
 #[component]
 pub fn VirtualKeyboard() -> Element {
     let mut keyboard = use_context::<KeyboardState>();
-    let mut session = use_context::<SessionState>();
     let mode = (keyboard.mode)();
     let active_overlay = (keyboard.overlay)();
     let preview = keyboard.preview_direction();
@@ -31,12 +39,10 @@ pub fn VirtualKeyboard() -> Element {
     } else {
         "keyboard-viewport"
     };
-    let transition = if animating {
-        " transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);"
-    } else {
-        ""
-    };
-    let track_style = format!("transform: translate({tx}px, {ty}px);{transition}");
+    let settle_ms = if animating { SETTLE_MS } else { 0 };
+    let track_style = format!(
+        "transform: translate({tx}%, {ty}%); transition: transform {settle_ms}ms cubic-bezier(0.2, 0.8, 0.2, 1);"
+    );
     let badge = preview.map(|direction| {
         let destination = mode_for_swipe(direction);
         format!("{} {}", destination.glyph(), destination.label())
@@ -54,53 +60,12 @@ pub fn VirtualKeyboard() -> Element {
                     let point = event.client_coordinates();
                     keyboard.pointer_down(event.pointer_id(), point.x, point.y);
                 },
-                onpointermove: move |event| {
-                    let point = event.client_coordinates();
-                    let pid = event.pointer_id();
-                    if let Some(mut active) = (keyboard.overlay)() {
-                        if active.pointer_id == pid {
-                            active.selected = overlay::hit_test(active.layout, point.x, point.y);
-                            keyboard.overlay.set(Some(active));
-                        }
-                        return;
-                    }
-                    keyboard.pointer_move(pid, point.x, point.y);
-                },
-                onpointerup: move |event| {
-                    let point = event.client_coordinates();
-                    let pid = event.pointer_id();
-                    if let Some(active) = (keyboard.overlay)() {
-                        if active.pointer_id == pid {
-                            if let Some(index) = active.selected {
-                                let option = active.spec.options[index];
-                                match active.purpose {
-                                    OverlayPurpose::InsertTemplate => {
-                                        session.insert_template(option.template);
-                                    }
-                                    OverlayPurpose::IndexLetter => {
-                                        if let Some(letter) = option.template.chars().next() {
-                                            session.set_index_letter(letter);
-                                        }
-                                    }
-                                }
-                            }
-                            keyboard.finish_overlay();
-                        }
-                        return;
-                    }
-                    keyboard.pointer_up(pid, point.x, point.y);
-                },
-                onpointerleave: move |event| {
-                    keyboard.pointer_leave(event.pointer_id());
-                },
-                onpointercancel: move |_| {
-                    keyboard.pointer_cancel();
-                },
                 div { class: "keyboard-body",
                     div {
                         class: "{viewport_class}",
                         onmounted: move |event| {
                             let data = event.data();
+                            keyboard.set_panel_node(data.clone());
                             spawn(async move {
                                 if let Ok(rect) = data.get_client_rect().await {
                                     keyboard.set_panel(Bounds {
@@ -112,7 +77,12 @@ pub fn VirtualKeyboard() -> Element {
                                 }
                             });
                         },
-                        div { class: "keyboard-track", style: "{track_style}",
+                        div {
+                            class: "keyboard-track",
+                            style: "{track_style}",
+                            ontransitionend: move |_| {
+                                keyboard.settle_transition_end();
+                            },
                             div { class: "keyboard-panel is-current",
                                 ModePanel { mode }
                             }

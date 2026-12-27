@@ -20,6 +20,14 @@
 //! parentheses around a structured operand are stripped from the notation (the source keeps
 //! them), so invisible syntax never contributes phantom cursor stops.
 //!
+//! ## Boundary ownership
+//!
+//! At a junction between a structured node and adjacent parent content, the structure's edge
+//! (before/after) is the *single* canonical stop. A plain interior offset that coincides with a
+//! structure boundary is suppressed on the text side, and the notation renderer never pulls a
+//! parent-owned boundary offset back into a child's last slot. This keeps repeated right/left
+//! navigation strictly monotonic in traversal order with no visual revisits.
+//!
 //! ## Bound indices
 //!
 //! Summation/product indices are bound by *scope*, not by raw letter: a variable reference in a
@@ -365,6 +373,29 @@ impl InputBuffer {
         self.cursor = best;
     }
 
+    /// Land on the insertion position at `pos` after a structural move (backspace/delete stepping
+    /// over a skeleton or exiting a slot). Prefer an explicit before-edge at `pos` — that is what
+    /// "exit to the left of this structure" means, and it must not be snapped back into the slot
+    /// we just left. Otherwise take an interior stop at `pos`; only fall back to snapping when
+    /// `pos` is not itself a valid position.
+    fn land_after_move(&mut self, pos: usize) {
+        let positions = insertion_positions(&self.text);
+        if let Some(p) = positions.iter().find(|p| {
+            p.offset == pos && p.edge.as_ref().is_some_and(|e| e.side == EdgeSide::Before)
+        }) {
+            self.cursor = p.offset;
+            self.edge.clone_from(&p.edge);
+            return;
+        }
+        if let Some(p) = positions.iter().find(|p| p.offset == pos && p.edge.is_none()) {
+            self.cursor = p.offset;
+            self.edge = None;
+            return;
+        }
+        self.cursor = pos;
+        self.snap_offset();
+    }
+
     pub fn insert(&mut self, text: &str) {
         let starts_number =
             !text.is_empty() && (text == "." || text.chars().all(|c| c.is_ascii_digit()));
@@ -461,7 +492,9 @@ impl InputBuffer {
                 self.cursor = a;
             }
             DeleteAction::Move(pos) => {
-                self.cursor = pos;
+                self.settled = false;
+                self.land_after_move(pos);
+                return;
             }
             DeleteAction::Char => {
                 if self.cursor == 0 {
@@ -487,7 +520,9 @@ impl InputBuffer {
                 self.cursor = a;
             }
             DeleteAction::Move(pos) => {
-                self.cursor = pos;
+                self.settled = false;
+                self.land_after_move(pos);
+                return;
             }
             DeleteAction::Char => {
                 let next = self.next_boundary();
@@ -716,7 +751,7 @@ pub fn editable_notation(input: &str, cursor: usize) -> Notation {
 #[must_use]
 pub fn editable_notation_at(input: &str, caret: &Cursor) -> Notation {
     let mut placed = false;
-    let node = explode(notation(input), caret, &mut placed, false);
+    let node = explode(notation(input), caret, &mut placed, false, false);
     if placed {
         node
     } else {
@@ -736,7 +771,38 @@ fn ends_at_next_structure(children: &[Notation], index: usize) -> bool {
     matches!((next_start, child_end), (Some(start), Some(end)) if start == end)
 }
 
-fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool) -> Notation {
+/// Mirror of [`ends_at_next_structure`]: whether `child` begins exactly where the previous
+/// sibling structured node ends. There the structure's after-edge owns the boundary, so the
+/// following text must not emit a plain leading stop at the same offset (which the renderer
+/// would otherwise draw back inside the structure's last slot, revisiting a visual position).
+fn starts_after_structure(children: &[Notation], index: usize) -> bool {
+    if index == 0 {
+        return false;
+    }
+    let prev_end = match &children[index - 1] {
+        Notation::Fraction { span, .. } | Notation::Structured { span, .. } => Some(span.end),
+        _ => None,
+    };
+    let child_start = notation_span(&children[index]).map(|span| span.start);
+    matches!((prev_end, child_start), (Some(end), Some(start)) if end == start)
+}
+
+/// Whether the next sibling begins exactly where `child` ends (any kind). Used by the renderer
+/// to decide that a structure's end junction is owned by parent content, so a plain caret at
+/// `span.end` must not be pulled into the structure's last slot.
+fn next_begins_at_end(children: &[Notation], index: usize) -> bool {
+    let child_end = notation_span(&children[index]).map(|span| span.end);
+    let next_start = children.get(index + 1).and_then(notation_span).map(|span| span.start);
+    matches!((child_end, next_start), (Some(end), Some(start)) if end == start)
+}
+
+fn explode(
+    node: Notation,
+    caret: &Cursor,
+    placed: &mut bool,
+    suppress_start: bool,
+    suppress_end: bool,
+) -> Notation {
     match node {
         Notation::Text { text, class, span, atomic } => {
             let mut parts = Vec::new();
@@ -748,7 +814,7 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                 return row(parts);
             }
             if atomic {
-                if !*placed && caret.edge.is_none() && caret.offset <= span.start {
+                if !*placed && !suppress_start && caret.edge.is_none() && caret.offset <= span.start {
                     parts.push(Notation::Caret);
                     *placed = true;
                 }
@@ -760,9 +826,11 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                 return row(parts);
             }
             let mut offset = span.start;
+            let mut first = true;
             for ch in text.chars() {
                 let next = offset + ch.len_utf8();
-                if !*placed && caret.edge.is_none() && caret.offset <= offset {
+                let skip_leading = first && suppress_start;
+                if !*placed && !skip_leading && caret.edge.is_none() && caret.offset <= offset {
                     parts.push(Notation::Caret);
                     *placed = true;
                 }
@@ -773,6 +841,7 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                     atomic: false,
                 });
                 offset = next;
+                first = false;
             }
             if !*placed && !suppress_end && caret.edge.is_none() && caret.offset <= offset {
                 parts.push(Notation::Caret);
@@ -781,18 +850,28 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
             row(parts)
         }
         Notation::Row(children) => {
-            let suppress: Vec<bool> = children
+            let suppress_start_flags: Vec<bool> = children
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    starts_after_structure(&children, index) || (suppress_start && index == 0)
+                })
+                .collect();
+            let suppress_end_flags: Vec<bool> = children
                 .iter()
                 .enumerate()
                 .map(|(index, _)| {
                     ends_at_next_structure(&children, index)
+                        || next_begins_at_end(&children, index)
                         || (suppress_end && index + 1 == children.len())
                 })
                 .collect();
             row(children
                 .into_iter()
                 .enumerate()
-                .map(|(index, child)| explode(child, caret, placed, suppress[index]))
+                .map(|(index, child)| {
+                    explode(child, caret, placed, suppress_start_flags[index], suppress_end_flags[index])
+                })
                 .collect())
         }
         Notation::Fraction { numerator, denominator, span, slash } => {
@@ -801,8 +880,8 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                 && edge.span == span
             {
                 let fraction = Notation::Fraction {
-                    numerator: Box::new(explode(*numerator, caret, placed, false)),
-                    denominator: Box::new(explode(*denominator, caret, placed, false)),
+                    numerator: Box::new(explode(*numerator, caret, placed, false, false)),
+                    denominator: Box::new(explode(*denominator, caret, placed, false, false)),
                     span,
                     slash,
                 };
@@ -812,8 +891,8 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                     EdgeSide::After => row(vec![fraction, Notation::Caret]),
                 };
             }
-            let mut num = explode(*numerator, caret, placed, false);
-            let mut den = explode(*denominator, caret, placed, false);
+            let mut num = explode(*numerator, caret, placed, false, false);
+            let mut den = explode(*denominator, caret, placed, false, false);
             if !*placed
                 && caret.edge.is_none()
                 && caret.offset >= span.start
@@ -823,21 +902,28 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                 let den_end = notation_span(&den).map_or(span.end, |s| s.end);
                 if caret.offset <= num_start {
                     num = row(vec![Notation::Caret, num]);
+                    *placed = true;
                 } else if caret.offset <= slash {
                     num = row(vec![num, Notation::Caret]);
+                    *placed = true;
                 } else if caret.offset >= den_end {
-                    den = row(vec![den, Notation::Caret]);
+                    // The end boundary belongs to the parent when content follows; do not pull
+                    // a parent-owned offset back into the denominator (that revisits a stop).
+                    if !suppress_end {
+                        den = row(vec![den, Notation::Caret]);
+                        *placed = true;
+                    }
                 } else {
                     den = row(vec![Notation::Caret, den]);
+                    *placed = true;
                 }
-                *placed = true;
             }
             Notation::Fraction { numerator: Box::new(num), denominator: Box::new(den), span, slash }
         }
         Notation::Structured { kind, slots, span } => {
             let mut new_slots: Vec<Notation> = slots
                 .into_iter()
-                .map(|slot| explode(slot, caret, placed, false))
+                .map(|slot| explode(slot, caret, placed, false, false))
                 .collect();
             if !*placed
                 && let Some(edge) = &caret.edge
@@ -869,7 +955,7 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                         Notation::Caret,
                         Notation::Structured { kind, slots: new_slots, span },
                     ]);
-                } else if caret.offset == span.end && span.end > last_end {
+                } else if caret.offset == span.end && (span.end > last_end || suppress_end) {
                     *placed = true;
                     return row(vec![
                         Notation::Structured { kind, slots: new_slots, span },
@@ -894,6 +980,7 @@ fn explode(node: Notation, caret: &Cursor, placed: &mut bool, suppress_end: bool
                     }
                 }
                 if !done
+                    && !suppress_end
                     && let Some(last) = new_slots.last_mut()
                 {
                     let taken = std::mem::replace(last, Notation::Caret);
@@ -1175,12 +1262,6 @@ fn row(parts: Vec<Notation>) -> Notation {
 /// Whether an edge still refers to a live structured node in the notation.
 fn edge_exists(node: &Notation, edge: &StructureEdge) -> bool {
     match node {
-        Notation::Fraction { numerator, denominator, span, .. }
-        if false =>
-            {
-                let _ = (numerator, denominator);
-                *span == edge.span
-            }
         Notation::Fraction { numerator, denominator, span, .. } => {
             *span == edge.span
                 || edge_exists(numerator, edge)
@@ -1200,33 +1281,41 @@ fn edge_exists(node: &Notation, edge: &StructureEdge) -> bool {
 
 /// The ordered, unique insertion positions for `text`, in traversal order. Every structured node
 /// contributes an outside before-edge, its slot interiors, and an outside after-edge; offsets are
-/// non-decreasing, so navigation never cycles.
+/// non-decreasing, so navigation never cycles. Junction offsets are owned by the structure edge,
+/// never duplicated by an adjacent plain text stop.
 #[must_use]
 pub fn insertion_positions(text: &str) -> Vec<Cursor> {
     let mut out = Vec::new();
-    collect_positions(&notation(text), &mut out, false);
+    collect_positions(&notation(text), &mut out, false, false);
     out.dedup();
     out
 }
 
-fn collect_positions(node: &Notation, out: &mut Vec<Cursor>, skip_end: bool) {
+fn collect_positions(node: &Notation, out: &mut Vec<Cursor>, skip_start: bool, skip_end: bool) {
     match node {
         Notation::Text { text, span, atomic, .. } => {
             if text.is_empty() {
+                // An empty slot is always an editable location; never suppress its only stop.
                 out.push(Cursor::at(span.start));
                 return;
             }
             if *atomic {
-                out.push(Cursor::at(span.start));
+                if !skip_start {
+                    out.push(Cursor::at(span.start));
+                }
                 if !skip_end {
                     out.push(Cursor::at(span.end));
                 }
                 return;
             }
             let mut offset = span.start;
+            let mut first = true;
             for ch in text.chars() {
-                out.push(Cursor::at(offset));
+                if !(first && skip_start) {
+                    out.push(Cursor::at(offset));
+                }
                 offset += ch.len_utf8();
+                first = false;
             }
             if !skip_end {
                 out.push(Cursor::at(offset));
@@ -1234,15 +1323,16 @@ fn collect_positions(node: &Notation, out: &mut Vec<Cursor>, skip_end: bool) {
         }
         Notation::Row(parts) => {
             for (index, child) in parts.iter().enumerate() {
-                let suppress =
+                let ss = starts_after_structure(parts, index) || (skip_start && index == 0);
+                let se =
                     ends_at_next_structure(parts, index) || (skip_end && index + 1 == parts.len());
-                collect_positions(child, out, suppress);
+                collect_positions(child, out, ss, se);
             }
         }
         Notation::Fraction { numerator, denominator, span, .. } => {
             out.push(Cursor::edge(*span, EdgeSide::Before));
-            collect_positions(numerator, out, false);
-            collect_positions(denominator, out, false);
+            collect_positions(numerator, out, false, false);
+            collect_positions(denominator, out, false, false);
             if !skip_end {
                 out.push(Cursor::edge(*span, EdgeSide::After));
             }
@@ -1250,7 +1340,7 @@ fn collect_positions(node: &Notation, out: &mut Vec<Cursor>, skip_end: bool) {
         Notation::Structured { slots, span, .. } => {
             out.push(Cursor::edge(*span, EdgeSide::Before));
             for slot in slots {
-                collect_positions(slot, out, false);
+                collect_positions(slot, out, false, false);
             }
             if !skip_end {
                 out.push(Cursor::edge(*span, EdgeSide::After));
@@ -1626,6 +1716,24 @@ fn regions(expr: &Expr) -> Vec<Span> {
     out
 }
 
+/// Spans of call arguments. An operator inserted at the end of a call argument is already
+/// protected by the call's own parentheses, so it must not be wrapped again — wrapping would
+/// produce redundant double parentheses like `sin((5+6))` instead of `sin(5+6)`. A fraction
+/// numerator/denominator *inside* the argument is a different (inner) region and is still wrapped.
+fn call_arg_regions(expr: &Expr) -> Vec<Span> {
+    let mut out = Vec::new();
+    fn rec(expr: &Expr, out: &mut Vec<Span>) {
+        if let Expr::Call { arg, .. } = expr {
+            out.push(arg.span());
+        }
+        for child in child_exprs(expr) {
+            rec(child, out);
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
 /// The innermost region whose end is at `cursor` (operator insertion protection).
 fn innermost_region(expr: &Expr, cursor: usize) -> Option<Span> {
     regions(expr)
@@ -1653,7 +1761,8 @@ fn wrap(text: &str, a: usize, b: usize) -> String {
 /// offset, and the length of the inserted payload (excluding any wrapping parens).
 ///
 /// * Interior caret: an operator at the end of an open region wraps that region so the operator
-///   stays inside it (`2^3` + `+` → `2^(3+)`).
+///   stays inside it (`2^3` + `+` → `2^(3+)`). A call argument is already bounded by the call's
+///   parentheses, so it is not wrapped again (`sin(5)` + `+` → `sin(5+)`).
 /// * Outside edge: the insert stays outside the node — auto-multiplying an operand, wrapping the
 ///   node for `^`, or wrapping the parent slot when the node is last in it.
 fn splice(text: &str, caret: &Cursor, payload: &str, is_template: bool) -> (String, usize, usize) {
@@ -1673,6 +1782,7 @@ fn splice(text: &str, caret: &Cursor, payload: &str, is_template: bool) -> (Stri
         if payload.contains(['+', '-', '*', '/', '^'])
             && let Some(region) = innermost_region(&tree, offset)
             && region.start < region.end
+            && !call_arg_regions(&tree).contains(&region)
         {
             let next = wrap(text, region.start, region.end);
             let at = offset + 1;
@@ -2139,6 +2249,16 @@ mod tests {
     }
 
     #[test]
+    fn call_argument_operator_does_not_add_redundant_parens() {
+        let mut buffer = InputBuffer::new();
+        buffer.insert_template("sin()");
+        buffer.insert("5");
+        buffer.insert("+");
+        buffer.insert("6");
+        assert_eq!(buffer.text(), "sin(5+6)");
+    }
+
+    #[test]
     fn caret_rendered_inside_argument() {
         assert!(flat(&editable_notation("sin(5)", 4)).contains('|'));
     }
@@ -2347,7 +2467,8 @@ mod tests {
         b.end();
         b.insert("6");
         assert_eq!(b.text(), "2^5*6");
-        assert_eq!(evaluate(b.text(), Precision::default()), Outcome::Value("384".to_string()));
+        // (2^5) * 6 = 32 * 6 = 192.
+        assert_eq!(evaluate(b.text(), Precision::default()), Outcome::Value("192".to_string()));
     }
 
     #[test]
@@ -2500,5 +2621,116 @@ mod tests {
         b.set_cursor(10);
         b.insert_bound_index();
         assert_eq!(b.text(), "sum(k,1,5,k)");
+    }
+
+    // ---- Issue 1: fraction-end boundary ownership / no cursor loop -----------
+
+    /// The required regression corpus: every position is reachable in both directions with no
+    /// cycles, including fractions in parents, exponents, calls and summation bodies.
+    #[test]
+    fn fraction_end_regression_corpus_is_fully_traversable() {
+        for text in [
+            "((1)/(2)) + 1",
+            "2^(1/2) + 1",
+            "2^(1/(3+4)) + 1",
+            "(1/2) + (3/4)",
+            "sin(1/2) + 1",
+            "sum(k,1,10,1/2)",
+            "prod(k,1,4,1/2) + 1",
+            "((1)/(2))^(3/4) + 1",
+            "sin(1/(2+3)) + 1",
+        ] {
+            assert_traversable(text);
+        }
+    }
+
+    /// At the fraction's end boundary there is exactly one stop (the after-edge); the following
+    /// parent text does not contribute a duplicate plain stop that would render back inside the
+    /// denominator. Right navigation then advances into the `+ 1` tail.
+    #[test]
+    fn fraction_end_boundary_is_owned_once_and_advances_into_parent() {
+        let text = "((1)/(2)) + 1";
+        let positions = insertion_positions(text);
+        let at_end: Vec<_> = positions.iter().filter(|p| p.offset == 9).collect();
+        assert_eq!(at_end.len(), 1, "fraction end boundary must be a single stop");
+        assert!(at_end[0].edge.is_some(), "the stop must be the fraction after-edge");
+        assert_eq!(at_end[0].edge.as_ref().unwrap().side, EdgeSide::After);
+
+        let mut b = buffer(text);
+        b.home();
+        let mut offsets = vec![b.cursor()];
+        for _ in 0..positions.len() + 2 {
+            b.move_right();
+            offsets.push(b.cursor());
+        }
+        for w in offsets.windows(2) {
+            assert!(w[0] <= w[1], "right navigation must be monotonic");
+        }
+        assert!(offsets.contains(&12), "must reach the trailing operand");
+        assert_eq!(*offsets.last().unwrap(), text.len());
+        assert!(b.at_end());
+
+        // Left navigation is the exact reverse traversal back to the start.
+        for _ in 0..positions.len() + 2 {
+            b.move_left();
+        }
+        assert!(b.at_start());
+        assert_eq!(b.cursor(), positions[0].offset);
+    }
+
+    /// Stepping right from the denominator end leaves the fraction and never returns to a
+    /// previously visited logical position (the invariant from the report).
+    #[test]
+    fn right_from_denominator_end_never_revisits() {
+        let text = "((1)/(2)) + 1";
+        let positions = insertion_positions(text);
+        let mut b = buffer(text);
+        b.home();
+        let mut seen: std::collections::HashSet<Cursor> = std::collections::HashSet::new();
+        assert!(seen.insert(b.caret()));
+        // Exactly `len - 1` right steps visit every distinct position once, ending at the last.
+        for _ in 1..positions.len() {
+            b.move_right();
+            assert!(seen.insert(b.caret()), "revisited a logical cursor position");
+        }
+        assert_eq!(b.caret(), *positions.last().unwrap());
+        assert_eq!(seen.len(), positions.len());
+    }
+
+    /// A fraction inside an exponent: leaving the inner fraction, then the power, advances to
+    /// the parent tail without revisiting the denominator-end visual position.
+    #[test]
+    fn fraction_in_exponent_advances_to_parent_tail() {
+        let text = "2^(1/2) + 1";
+        let positions = insertion_positions(text);
+        // Offset 7 is shared by the inner fraction after-edge and the power after-edge (two
+        // distinct logical edges), but there is no plain interior duplicate at that offset.
+        let plain_at_seven = positions.iter().filter(|p| p.offset == 7 && p.edge.is_none()).count();
+        assert_eq!(plain_at_seven, 0);
+        let mut b = buffer(text);
+        b.home();
+        let mut offsets = vec![b.cursor()];
+        for _ in 0..positions.len() + 2 {
+            b.move_right();
+            offsets.push(b.cursor());
+        }
+        for w in offsets.windows(2) {
+            assert!(w[0] <= w[1]);
+        }
+        assert_eq!(*offsets.last().unwrap(), text.len());
+    }
+
+    /// Empty structural slots remain reachable insertion positions (issue 7 groundwork): the
+    /// empty summation/product body exposes an interior stop at its hole offset.
+    #[test]
+    fn empty_big_op_body_has_an_interior_insertion_stop() {
+        for text in ["sum(k,1,,)", "prod(k,1,,)"] {
+            let positions = insertion_positions(text);
+            let body_offset = text.len() - 1; // the hole just before the closing ')'
+            assert!(
+                positions.iter().any(|p| p.edge.is_none() && p.offset == body_offset),
+                "{text}: empty body must expose an interior stop"
+            );
+        }
     }
 }

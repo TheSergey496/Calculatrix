@@ -3,10 +3,16 @@
 //! ADR D6: swipe directions are ABSOLUTE destinations, never relative to the active mode.
 //! ADR D16: a swipe whose destination is the already-active mode is ignored entirely.
 //!
-//! The keyboard is a *controlled drag*: the live displacement translates the panel track, the
-//! adjacent panel is revealed progressively, and release either commits (animate the remaining
-//! distance) or cancels (animate back to the origin). Nothing here triggers a fixed-duration
-//! animation on recognition; the drag itself is the animation progress.
+//! ## One coordinate system
+//!
+//! The single source of truth for the keyboard's position is *progress*: a signed magnitude in
+//! `[0, 1]` along the locked axis, where `1` means the incoming panel has fully replaced the
+//! outgoing one. Progress is derived from the finger displacement divided by the measured panel
+//! extent, and it is rendered as a percentage of the track's own box (`translate(p * 100%)`).
+//! Because the adjacent panel is parked exactly one extent off-screen, progress `1` lands it
+//! pixel-exactly on the current panel's resting rect — so committing and resetting the track is
+//! visually a no-op, on both axes, at any panel size. Dragging and settling use the same
+//! progress value, so the handoff cannot jump.
 //!
 //! ```text
 //!               BASIC          swipe DOWN  pulls Basic in from the top
@@ -193,9 +199,58 @@ const fn axis_of(direction: SwipeDirection) -> SwipeAxis {
     }
 }
 
-/// The live track translation for a drag: the actual finger displacement along the locked axis,
-/// clamped to one panel extent. Zero when the drag points at the already-active mode (you cannot
-/// drag a panel toward itself). Reversing the displacement reverses the translation.
+/// The panel extent along a locked axis, used only to normalise finger pixels into progress.
+#[must_use]
+pub fn axis_extent(axis: SwipeAxis, width: f64, height: f64) -> f64 {
+    if axis == SwipeAxis::Horizontal { width } else { height }
+}
+
+/// Normalised drag progress in `[0, 1]` along the live direction: `0` at the origin, `1` at a
+/// full panel extent. Identical geometry on both axes; there is no partial-travel cap.
+#[must_use]
+pub fn drag_progress(
+    axis: SwipeAxis,
+    direction: SwipeDirection,
+    dx: f64,
+    dy: f64,
+    current: KeyboardMode,
+    width: f64,
+    height: f64,
+) -> f64 {
+    if resolve_swipe(current, direction).is_none() {
+        return 0.0;
+    }
+    let extent = axis_extent(axis, width, height).max(1.0);
+    let along = along_axis(axis, dx, dy);
+    let signed = match direction {
+        SwipeDirection::Right | SwipeDirection::Down => along,
+        SwipeDirection::Left | SwipeDirection::Up => -along,
+    };
+    (signed / extent).clamp(0.0, 1.0)
+}
+
+/// Render a progress value as the track's `translate` percentages. The track fills the viewport
+/// and the adjacent panel sits exactly one extent off-screen, so `100%` is a pixel-exact swap on
+/// both axes regardless of the measured size.
+#[must_use]
+pub fn track_percent(direction: SwipeDirection, progress: f64) -> (f64, f64) {
+    let p = progress.clamp(0.0, 1.0) * 100.0;
+    match direction {
+        SwipeDirection::Right => (p, 0.0),
+        SwipeDirection::Left => (-p, 0.0),
+        SwipeDirection::Down => (0.0, p),
+        SwipeDirection::Up => (0.0, -p),
+    }
+}
+
+/// The progress a settle animates to: a full extent on commit, the exact origin on cancel.
+#[must_use]
+pub const fn settle_progress(commit: bool) -> f64 {
+    if commit { 1.0 } else { 0.0 }
+}
+
+/// The live track translation in pixels. Kept for geometry reasoning and tests; rendering uses
+/// [`track_percent`] so it never depends on a measured size being correct.
 #[must_use]
 pub fn drag_translation(
     axis: SwipeAxis,
@@ -206,12 +261,10 @@ pub fn drag_translation(
     width: f64,
     height: f64,
 ) -> (f64, f64) {
-    if resolve_swipe(current, direction).is_none() {
-        return (0.0, 0.0);
-    }
-    let extent = if axis == SwipeAxis::Horizontal { width } else { height };
-    let along = along_axis(axis, dx, dy).clamp(-extent, extent);
-    if axis == SwipeAxis::Horizontal { (along, 0.0) } else { (0.0, along) }
+    let progress = drag_progress(axis, direction, dx, dy, current, width, height);
+    let extent = axis_extent(axis, width, height);
+    let (px, py) = track_percent(direction, progress);
+    (px / 100.0 * extent, py / 100.0 * extent)
 }
 
 /// Whether releasing the drag commits a transition: the displacement *in the live direction*
@@ -232,24 +285,16 @@ pub fn drag_commit(
     if signed >= config.min_distance { resolve_swipe(current, direction) } else { None }
 }
 
-/// The track translation a settle animation targets: the full panel extent on commit, or the
-/// exact origin on cancel.
+/// The settle target in pixels (test/geometry helper; rendering uses progress percentages).
 #[must_use]
-pub const fn settle_translation(
+pub fn settle_translation(
     direction: SwipeDirection,
     width: f64,
     height: f64,
     commit: bool,
 ) -> (f64, f64) {
-    if !commit {
-        return (0.0, 0.0);
-    }
-    match direction {
-        SwipeDirection::Right => (width, 0.0),
-        SwipeDirection::Left => (-width, 0.0),
-        SwipeDirection::Down => (0.0, height),
-        SwipeDirection::Up => (0.0, -height),
-    }
+    let (px, py) = track_percent(direction, settle_progress(commit));
+    (px / 100.0 * width, py / 100.0 * height)
 }
 
 /// The placement class of the adjacent panel being revealed (the edge it slides in from).
@@ -267,8 +312,9 @@ pub const fn adjacent_class(direction: SwipeDirection) -> &'static str {
 mod tests {
     use super::{
         KeyboardMode, SwipeAxis, SwipeConfig, SwipeDirection, adjacent_class, along_axis,
-        detect_swipe, direction_of, drag_commit, drag_translation, lock_axis, mode_for_swipe,
-        resolve_swipe, settle_translation,
+        axis_extent, detect_swipe, direction_of, drag_commit, drag_progress, drag_translation,
+        lock_axis, mode_for_swipe, resolve_swipe, settle_progress, settle_translation,
+        track_percent,
     };
 
     const W: f64 = 360.0;
@@ -311,21 +357,22 @@ mod tests {
 
     #[test]
     fn drag_follows_the_finger_continuously() {
-        // Slow and fast drags both map displacement directly to translation.
         let (x, y) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 12.0, 0.0, KeyboardMode::Basic, W, H);
-        assert_eq!((x, y), (12.0, 0.0));
+        assert!((x - 12.0).abs() < 1e-9 && y.abs() < 1e-9);
         let (x, y) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 200.0, 0.0, KeyboardMode::Basic, W, H);
-        assert_eq!((x, y), (200.0, 0.0));
+        assert!((x - 200.0).abs() < 1e-9 && y.abs() < 1e-9);
         let (x, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -55.0, KeyboardMode::Basic, W, H);
-        assert_eq!((x, y), (0.0, -55.0));
+        assert!(x.abs() < 1e-9 && (y + 55.0).abs() < 1e-9);
     }
 
     #[test]
     fn drag_is_clamped_to_one_panel() {
         let (x, _) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 9999.0, 0.0, KeyboardMode::Basic, W, H);
-        assert_eq!(x, W);
-        let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 9999.0, KeyboardMode::Basic, W, H);
-        assert_eq!(y, H);
+        assert!((x - W).abs() < 1e-9);
+        // Down targets Basic, so drag from a non-Basic mode (Down from Basic is the active mode
+        // and is intentionally zero — see `drag_toward_the_active_mode_is_zero`).
+        let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 9999.0, KeyboardMode::Calculus, W, H);
+        assert!((y - H).abs() < 1e-9);
     }
 
     #[test]
@@ -333,9 +380,8 @@ mod tests {
         let forward = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 80.0, 0.0, KeyboardMode::Basic, W, H);
         let back = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 20.0, 0.0, KeyboardMode::Basic, W, H);
         assert!(back.0 < forward.0);
-        // Crossing the origin flips the live direction and reveals the other neighbour.
         let reversed = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Left, -30.0, 0.0, KeyboardMode::Basic, W, H);
-        assert_eq!(reversed.0, -30.0);
+        assert!((reversed.0 + 30.0).abs() < 1e-9);
     }
 
     #[test]
@@ -358,7 +404,6 @@ mod tests {
         let config = SwipeConfig::default();
         assert_eq!(drag_commit(SwipeDirection::Right, 30.0, 0.0, KeyboardMode::Basic, config), None);
         assert_eq!(drag_commit(SwipeDirection::Right, -10.0, 0.0, KeyboardMode::Basic, config), None);
-        // Returning close to the origin cancels completely.
         assert_eq!(drag_commit(SwipeDirection::Right, 2.0, 0.0, KeyboardMode::Basic, config), None);
     }
 
@@ -407,5 +452,89 @@ mod tests {
         assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0).unwrap()), KeyboardMode::Calculus);
         assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0).unwrap()), KeyboardMode::Basic);
         assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0).unwrap()), KeyboardMode::Matrices);
+    }
+
+    // ---- Full-travel continuity and the drag→settle handoff ------------------
+
+    #[test]
+    fn axis_extent_matches_the_rendered_travel_on_both_axes() {
+        assert_eq!(axis_extent(SwipeAxis::Horizontal, W, H), W);
+        assert_eq!(axis_extent(SwipeAxis::Vertical, W, H), H);
+    }
+
+    /// Vertical dragging follows the finger across the *entire* extent — no partial-travel cap.
+    #[test]
+    fn vertical_drag_follows_through_the_full_transition() {
+        for fraction in [0.1, 0.3, 0.5, 0.8, 1.0] {
+            let dy = fraction * H;
+            let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, dy, KeyboardMode::Calculus, W, H);
+            assert!((y - dy).abs() < 1e-9, "down at {fraction}: {y} != {dy}");
+            let progress = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, dy, KeyboardMode::Calculus, W, H);
+            assert!((progress - fraction).abs() < 1e-9);
+
+            let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -dy, KeyboardMode::Basic, W, H);
+            assert!((y + dy).abs() < 1e-9, "up at {fraction}: {y} != -{dy}");
+            let progress = drag_progress(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -dy, KeyboardMode::Basic, W, H);
+            assert!((progress - fraction).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn horizontal_and_vertical_progress_share_geometry() {
+        let hx = drag_progress(SwipeAxis::Horizontal, SwipeDirection::Right, 0.8 * W, 0.0, KeyboardMode::Basic, W, H);
+        let vy = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 0.8 * H, KeyboardMode::Calculus, W, H);
+        assert!((hx - 0.8).abs() < 1e-9);
+        assert!((vy - 0.8).abs() < 1e-9);
+        assert!((hx - vy).abs() < 1e-9);
+    }
+
+    /// A full extent renders as exactly 100% on the moving axis for every direction, so the
+    /// incoming panel lands pixel-exactly on the outgoing panel's resting rect at any size.
+    #[test]
+    fn full_progress_is_one_hundred_percent_on_every_axis() {
+        assert_eq!(track_percent(SwipeDirection::Right, 1.0), (100.0, 0.0));
+        assert_eq!(track_percent(SwipeDirection::Left, 1.0), (-100.0, 0.0));
+        assert_eq!(track_percent(SwipeDirection::Down, 1.0), (0.0, 100.0));
+        assert_eq!(track_percent(SwipeDirection::Up, 1.0), (0.0, -100.0));
+        for d in [SwipeDirection::Up, SwipeDirection::Down, SwipeDirection::Left, SwipeDirection::Right] {
+            assert_eq!(track_percent(d, 0.0), (0.0, 0.0));
+            assert_eq!(track_percent(d, settle_progress(false)), (0.0, 0.0));
+            let (x, y) = track_percent(d, settle_progress(true));
+            assert!((x.abs() + y.abs() - 100.0).abs() < 1e-9);
+        }
+    }
+
+    /// Rendering is independent of the measured extent: the same progress gives the same
+    /// percentages whatever the panel size, so a stale measurement cannot short-stop the panel.
+    #[test]
+    fn rendered_percent_is_independent_of_measured_size() {
+        for (w, h) in [(360.0, 280.0), (412.0, 915.0), (1024.0, 600.0)] {
+            let p = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 0.62 * h, KeyboardMode::Calculus, w, h);
+            assert!((p - 0.62).abs() < 1e-9);
+            let (x, y) = track_percent(SwipeDirection::Down, p);
+            assert!(x.abs() < 1e-9 && (y - 62.0).abs() < 1e-9);
+        }
+    }
+
+    /// The settle continues from the painted drag progress to the target — the remaining
+    /// distance only, never a reset to a fixed frame.
+    #[test]
+    fn settle_handoff_targets_remaining_distance_from_current_position() {
+        let from = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 0.8 * H, KeyboardMode::Calculus, W, H);
+        let commit_target = settle_progress(true);
+        assert!(commit_target > from);
+        assert!((commit_target - from - 0.2).abs() < 1e-9);
+        let cancel_target = settle_progress(false);
+        assert!(cancel_target < from);
+        assert_eq!(cancel_target, 0.0);
+    }
+
+    #[test]
+    fn vertical_reversal_is_continuous() {
+        let forward = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 120.0, KeyboardMode::Calculus, W, H);
+        let back = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 40.0, KeyboardMode::Calculus, W, H);
+        assert!(back.1 < forward.1);
+        let reversed = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -60.0, KeyboardMode::Calculus, W, H);
+        assert!((reversed.1 + 60.0).abs() < 1e-9);
     }
 }
