@@ -1,29 +1,36 @@
 //! Renders a `Notation` tree as a thin SVG projection of the shared mathematical layout
 //! (`crate::math_layout`). The engine owns every position: glyph baselines, fraction bars,
-//! slot outlines, the caret rectangle and the hit-region tree all come from one geometry, so
-//! rendering, cursor placement and touch hit-testing cannot disagree.
+//! slot outlines and the caret rectangle all come from one geometry.
 //!
 //! SVG is used because `<text y>` places the alphabetic baseline exactly at the computed
 //! coordinate on every platform and font, and the whole canvas scales with CSS `font-size`
 //! (the existing 22px editor / 18px history / small-screen rules keep working unchanged).
 //!
-//! Taps: all children are `pointer-events: none`; a single handler on the canvas converts the
-//! client point into layout units through the measured element rect and hit-tests the shared
-//! region tree. `AfterSymbol` goes through the application layer's `cursor_after_symbol` (the
-//! documented tap-after-target rule, including structure edges); empty slots and slot
-//! backgrounds map to plain insertion offsets. The handler stops propagation so the line's
-//! fallback (caret to end) only fires on truly empty line area. Passive history renders have
-//! no handlers at all, so taps bubble to the recall button.
+//! Taps are identity-based, like the original working editor: every *painted* symbol that
+//! carries a source span is its own tap target (`pointer-events: all` + its own `onclick`),
+//! so tapping a glyph selects exactly that glyph's span — no coordinate measurement or
+//! conversion, and no dependence on a separate overlay aligning with the painted text.
+//! `AfterSymbol` goes through the application layer's `cursor_after_symbol` (the documented
+//! tap-after-target rule, including structure edges).
+//!
+//! Underneath the glyphs, the shared hit-region tree is rendered as transparent fallback
+//! rects (parents first, children last, full-canvas fallback first) for areas with no painted
+//! spanned glyph: empty slots, slot backgrounds, fraction bars, big-operator bands and
+//! synthetic delimiters. Those carry `Offset` / structure `AfterSymbol` actions. Because the
+//! painted glyphs are on top, a tap on a symbol always hits the symbol itself.
+//!
+//! Every handler stops propagation, so the line's fallback (caret to end) only fires on truly
+//! empty line area outside the canvas. Passive history renders emit no handlers and no tap
+//! rects, so taps bubble to the recall button. The caret keeps `pointer-events: none`.
 //!
 //! The caret is a rect from `layout.caret`; an effect keeps it scrolled into view with the
 //! same `scroll_to_with_options` pattern the history uses (Nearest = no movement when already
 //! visible). Caret movement never changes any layout measurement.
 //!
 //! The empty-editor placeholder is rendered through the same engine (`placeholder_layout`) so
-//! its height and top gap are identical to a real expression's — typing the first character
-//! never shifts the line vertically.
+//! its height and top gap are identical to a real expression's.
 
-use crate::math_layout::{self, Draw, HitAction};
+use crate::math_layout::{self, Draw, HitAction, HitRegion, MathLayout, Rect};
 use crate::state::SessionState;
 use calc_application::{Notation, TokenClass};
 use dioxus::prelude::*;
@@ -50,6 +57,23 @@ fn fmt(value: f64) -> String {
     format!("{value:.3}")
 }
 
+/// Append a hit region and then its descendants in paint order (parents first, children
+/// last). Used only for the fallback layer beneath the painted glyphs.
+fn collect_tap_targets(region: &HitRegion, out: &mut Vec<(Rect, HitAction)>) {
+    out.push((region.rect, region.action));
+    for child in &region.children {
+        collect_tap_targets(child, out);
+    }
+}
+
+/// Fallback tap regions in paint order, preceded by a full-canvas fallback carrying the root
+/// action (so padding-margin taps resolve like `hit_test`'s fallback).
+fn tap_targets(layout: &MathLayout) -> Vec<(Rect, HitAction)> {
+    let mut out = vec![(Rect::at(0.0, 0.0, layout.width, layout.height()), layout.hit.action)];
+    collect_tap_targets(&layout.hit, &mut out);
+    out
+}
+
 /// Top-level display entry. `editable` enables tap-to-place-caret and caret scrolling.
 /// `placeholder` renders the dim empty-editor "0" through the same layout metrics.
 #[component]
@@ -61,7 +85,6 @@ pub fn ExpressionDisplay(node: Notation, editable: bool, placeholder: Option<boo
     } else {
         math_layout::layout_notation(&node)
     };
-    let mut surface = use_signal(|| None::<Rc<MountedData>>);
     let mut caret_node = use_signal(|| None::<Rc<MountedData>>);
 
     // Keep the caret visible while navigating tall/wide structures. Subscribes to the buffer
@@ -88,7 +111,8 @@ pub fn ExpressionDisplay(node: Notation, editable: bool, placeholder: Option<boo
     let height = fmt(layout.height());
     let view_box = format!("0 0 {width} {height}");
     let style = format!("width: {width}em; height: {height}em;");
-    let tap_layout = layout.clone();
+    // Fallback layer exists only for the editable line; passive history renders stay inert.
+    let targets = if editable { tap_targets(&layout) } else { Vec::new() };
 
     let key = "caret";
     rsx! {
@@ -96,34 +120,33 @@ pub fn ExpressionDisplay(node: Notation, editable: bool, placeholder: Option<boo
             class: "math-row math-canvas",
             "viewBox": "{view_box}",
             style: "{style}",
-            onmounted: move |event| surface.set(Some(event.data())),
-            onclick: move |event| {
-                if !editable {
-                    return;
-                }
-                event.stop_propagation();
-                let point = event.client_coordinates();
-                let mounted = (*surface.peek()).clone();
-                let Some(mounted) = mounted else { return };
-                let layout = tap_layout.clone();
-                spawn(async move {
-                    let Ok(rect) = mounted.get_client_rect().await else { return };
-                    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
-                        return;
-                    }
-                    let x = (point.x - rect.origin.x) * layout.width / rect.size.width;
-                    let y = (point.y - rect.origin.y) * layout.height() / rect.size.height;
-                    match layout.hit_test(x, y) {
-                        HitAction::AfterSymbol(span) => {
-                            let caret = session.cursor_after_symbol(span);
-                            session.set_caret(caret);
+            // Fallback rects UNDER the painted glyphs: slots, bars, big-operator bands,
+            // synthetic delimiters, backgrounds. Inline pointer-events outranks the
+            // stylesheet's `.math-canvas rect { pointer-events: none }`.
+            for (index, (region, action)) in targets.into_iter().enumerate() {
+                rect {
+                    key: "hit{index}",
+                    class: "math-hit",
+                    "x": "{fmt(region.x)}",
+                    "y": "{fmt(region.y)}",
+                    "width": "{fmt(region.width)}",
+                    "height": "{fmt(region.height)}",
+                    style: "pointer-events: all; fill: transparent;",
+                    onclick: move |event| {
+                        event.stop_propagation();
+                        match action {
+                            HitAction::AfterSymbol(span) => {
+                                let caret = session.cursor_after_symbol(span);
+                                session.set_caret(caret);
+                            }
+                            HitAction::Offset(offset) => session.set_cursor(offset),
                         }
-                        HitAction::Offset(offset) => session.set_cursor(offset),
-                    }
-                });
-            },
+                    },
+                }
+            }
+            // Painted symbols ON TOP. Spanned glyphs are their own tap targets.
             for (index, draw) in layout.draws.iter().enumerate() {
-                DrawNode { key: "{index}", draw: draw.clone(), dim: is_placeholder }
+                DrawNode { key: "{index}", draw: draw.clone(), dim: is_placeholder, editable }
             }
             if let Some(caret) = layout.caret {
                 rect {
@@ -141,10 +164,11 @@ pub fn ExpressionDisplay(node: Notation, editable: bool, placeholder: Option<boo
     }
 }
 
-/// One display-list item. The engine has already resolved every coordinate; this component
-/// only projects it onto SVG. `dim` recolours glyphs for the empty-editor placeholder.
+/// One display-list item. Spanned glyphs become identity-based tap targets when editable;
+/// everything else is inert (the fallback layer beneath handles non-glyph areas).
 #[component]
-fn DrawNode(draw: Draw, dim: bool) -> Element {
+fn DrawNode(draw: Draw, dim: bool, editable: bool) -> Element {
+    let mut session = use_context::<SessionState>();
     match draw {
         Draw::Glyph(glyph) => {
             let class = if dim { "math-placeholder" } else { class_name(glyph.class) };
@@ -154,12 +178,26 @@ fn DrawNode(draw: Draw, dim: bool) -> Element {
                 fmt(glyph.baseline),
                 fmt(glyph.stretch)
             );
+            let span = glyph.span;
+            let tappable = editable && span.is_some();
+            let style = if tappable { "pointer-events: all; cursor: text;" } else { "" };
             rsx! {
                 text {
                     class: "{class}",
                     "font-size": "{fmt(glyph.size)}",
                     "text-anchor": "middle",
                     "transform": "{transform}",
+                    style: "{style}",
+                    onclick: move |event| {
+                        if !tappable {
+                            return;
+                        }
+                        event.stop_propagation();
+                        if let Some(span) = span {
+                            let caret = session.cursor_after_symbol(span);
+                            session.set_caret(caret);
+                        }
+                    },
                     "{glyph.text}"
                 }
             }

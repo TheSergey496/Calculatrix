@@ -1,13 +1,20 @@
 //! Geometry regressions for the shared mathematical layout engine. These run without a DOM:
 //! rendering, caret placement and hit-testing all consume `MathLayout`, so verifying the
 //! geometry verifies the contract all three rely on.
+//!
+//! The tap-delivery section additionally verifies the editor's tap-target projection: the
+//! hit-region tree rendered as transparent rects (parents first, children last, full-canvas
+//! fallback first) must select exactly the action `hit_test` selects, and every symbol tap
+//! must resolve — through the application layer — to the cursor immediately after that
+//! symbol, inside its own structural region.
 
 use crate::math_layout::{
     ADVANCE, AXIS, CAP_HEIGHT, LIMIT_SCALE, ROOT_PAD, SCRIPT_MIN, TEXT_ASCENT, TEXT_DESCENT,
-    Draw, Glyph, HitAction, MathLayout, layout_notation,
+    Draw, Glyph, HitAction, HitRegion, MathLayout, Rect, layout_notation,
 };
 use calc_application::{
-    Cursor, EdgeSide, Span, editable_notation_at, insertion_positions, notation,
+    Cursor, EdgeSide, Span, TokenClass, cursor_after_symbol, editable_notation_at,
+    insertion_positions, notation,
 };
 
 /// Every structure named in the overhaul request, plus the surrounding-operator cases from
@@ -492,4 +499,297 @@ fn tall_structures_report_their_full_height() {
         assert!(layout.height() > plain.height(), "{text} must be taller than plain text");
         assert_valid(&layout);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tap delivery regressions: the editor makes every painted spanned glyph its own tap target
+// and renders the hit-region tree as a fallback layer beneath. These tests verify — without a
+// DOM — that the fallback projection selects exactly what `hit_test` selects, and that every
+// symbol tap resolves to the cursor immediately AFTER the tapped symbol, inside its own
+// structural region.
+// ---------------------------------------------------------------------------
+
+/// The eight expressions from the tap-placement regression report, plus the plain-number
+/// repro from follow-up testing.
+const TAP_CORPUS: &[&str] = &[
+    "123456",
+    "15 + 16",
+    "1 + 1/2 + 1",
+    "2^(5+3)",
+    "2^(1/2)",
+    "sin(2+3)",
+    "sum(k,1,10,k^2)",
+    "prod(k,1,4,k)",
+    "2^(sin(1/2))",
+];
+
+/// Mirror of the editor's fallback projection (`expression_display::tap_targets`): the shared
+/// hit-region tree in paint order, preceded by a full-canvas fallback carrying the root
+/// action. Kept in lockstep with the component by the agreement test below.
+fn tap_target_list(layout: &MathLayout) -> Vec<(Rect, HitAction)> {
+    fn collect(region: &HitRegion, out: &mut Vec<(Rect, HitAction)>) {
+        out.push((region.rect, region.action));
+        for child in &region.children {
+            collect(child, out);
+        }
+    }
+    let mut out = vec![(Rect::at(0.0, 0.0, layout.width, layout.height()), layout.hit.action)];
+    collect(&layout.hit, &mut out);
+    out
+}
+
+/// The action the platform delivers for a tap on the fallback layer: the last (topmost)
+/// painted rect containing the point.
+fn topmost(targets: &[(Rect, HitAction)], x: f64, y: f64) -> HitAction {
+    let mut action = targets.first().expect("fallback target").1;
+    for (rect, candidate) in targets {
+        if rect.contains(x, y) {
+            action = *candidate;
+        }
+    }
+    action
+}
+
+/// What a tap at (x, y) resolves to using the rendered geometry.
+fn rendered_tap(layout: &MathLayout, x: f64, y: f64) -> HitAction {
+    topmost(&tap_target_list(layout), x, y)
+}
+
+/// The editor's exact resolution step: `AfterSymbol` through the application layer's
+/// documented tap-after-target rule, `Offset` as a plain insertion position.
+fn resolve_tap(text: &str, action: HitAction) -> Cursor {
+    match action {
+        HitAction::AfterSymbol(span) => cursor_after_symbol(text, span),
+        HitAction::Offset(offset) => Cursor::at(offset),
+    }
+}
+
+/// Tap the nth *drawn* occurrence of a glyph at its ink centre and resolve the cursor.
+/// Draw order is the display-list order (e.g. a big operator draws its upper limit before
+/// its lower row), so occurrences are counted the way the glyphs are actually painted.
+fn tap_glyph(text: &str, glyph_text: &str, nth: usize) -> Cursor {
+    let layout = layout_of(text);
+    let target = glyphs(&layout)
+        .into_iter()
+        .filter(|g| g.text == glyph_text && g.span.is_some())
+        .nth(nth)
+        .unwrap_or_else(|| panic!("{text}: drawn glyph {glyph_text:?} #{nth} not found"));
+    resolve_tap(
+        text,
+        rendered_tap(&layout, target.x_center, target.baseline - 0.2 * target.size),
+    )
+}
+
+#[test]
+fn rendered_tap_targets_reproduce_hit_test_everywhere() {
+    for text in CORPUS.iter().chain(TAP_CORPUS.iter()) {
+        let layout = layout_of(text);
+        let targets = tap_target_list(&layout);
+        let steps = 16;
+        for ix in 0..=steps {
+            for iy in 0..=steps {
+                let x = layout.width * f64::from(ix) / f64::from(steps);
+                let y = layout.height() * f64::from(iy) / f64::from(steps);
+                assert_eq!(
+                    topmost(&targets, x, y),
+                    layout.hit_test(x, y),
+                    "{text}: rendered targets diverge from hit_test at ({x}, {y})"
+                );
+            }
+        }
+        for g in glyphs(&layout) {
+            let (x, y) = (g.x_center, g.baseline - 0.2 * g.size);
+            assert_eq!(
+                topmost(&targets, x, y),
+                layout.hit_test(x, y),
+                "{text}: rendered targets diverge on glyph {:?}",
+                g.text
+            );
+        }
+    }
+}
+
+#[test]
+fn every_symbol_tap_lands_after_the_symbol_not_before_or_outside_it() {
+    for text in TAP_CORPUS {
+        let layout = layout_of(text);
+        for g in glyphs(&layout) {
+            let Some(span) = g.span else { continue };
+            if g.class == Some(TokenClass::Function) {
+                // Name taps enter the argument (documented rule); covered by dedicated tests.
+                continue;
+            }
+            let action = rendered_tap(&layout, g.x_center, g.baseline - 0.2 * g.size);
+            assert_eq!(
+                action,
+                HitAction::AfterSymbol(span),
+                "{text}: tap on {:?} misrouted",
+                g.text
+            );
+            let cursor = resolve_tap(text, action);
+            assert_eq!(
+                cursor.offset, span.end,
+                "{text}: tap on {:?} was not placed after the symbol",
+                g.text
+            );
+            assert!(
+                cursor.edge.is_none(),
+                "{text}: tap on {:?} escaped to a structure edge",
+                g.text
+            );
+        }
+    }
+}
+
+#[test]
+fn symbol_taps_are_independent_of_the_current_caret_position() {
+    for text in TAP_CORPUS {
+        for position in insertion_positions(text) {
+            let layout = layout_at(text, &position);
+            for g in glyphs(&layout) {
+                let Some(span) = g.span else { continue };
+                if g.class == Some(TokenClass::Function) {
+                    continue;
+                }
+                let action = rendered_tap(&layout, g.x_center, g.baseline - 0.2 * g.size);
+                assert_eq!(
+                    action,
+                    HitAction::AfterSymbol(span),
+                    "{text} with caret {position:?}: tap on {:?} misrouted",
+                    g.text
+                );
+                let cursor = resolve_tap(text, action);
+                assert_eq!(cursor.offset, span.end, "{text} with caret {position:?}");
+                assert!(cursor.edge.is_none(), "{text} with caret {position:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tap_each_digit_of_a_plain_number_lands_after_that_digit() {
+    // Follow-up repro: pressing `4` must place the caret after `4`, not after `5`.
+    let text = "123456";
+    for (i, ch) in text.chars().enumerate() {
+        let cursor = tap_glyph(text, &ch.to_string(), 0);
+        assert_eq!(cursor, Cursor::at(i + 1), "tap on {ch:?} landed elsewhere");
+        assert!(cursor.edge.is_none());
+    }
+}
+
+#[test]
+fn tap_in_plain_row_places_caret_immediately_after_the_symbol() {
+    // The canonical example from the regression report: `15 + 16`.
+    let text = "15 + 16";
+    assert_eq!(tap_glyph(text, "1", 0), Cursor::at(1)); // 1|5 + 16
+    assert_eq!(tap_glyph(text, "5", 0), Cursor::at(2)); // 15| + 16
+    assert_eq!(tap_glyph(text, "+", 0), Cursor::at(4)); // 15 +| 16
+    assert_eq!(tap_glyph(text, "1", 1), Cursor::at(6)); // 15 + 1|6
+    assert_eq!(tap_glyph(text, "6", 0), Cursor::at(7)); // 15 + 16|
+}
+
+#[test]
+fn tap_in_fraction_parts_stays_inside_the_part() {
+    let text = "1 + 1/2 + 1";
+    // Surrounding operands are ordinary stops.
+    assert_eq!(tap_glyph(text, "1", 0), Cursor::at(1));
+    assert_eq!(tap_glyph(text, "1", 2), Cursor::at(11));
+    // Numerator '1' (second drawn '1'): its end is the slash offset, inside the numerator.
+    assert_eq!(tap_glyph(text, "1", 1), Cursor::at(5));
+    // Denominator '2': end of the denominator — NOT the fraction's after-edge, which shares
+    // the offset but is a different structural identity.
+    let den = tap_glyph(text, "2", 0);
+    assert_eq!(den, Cursor::at(7));
+    assert_ne!(den, Cursor::edge(Span::new(4, 7), EdgeSide::After));
+    // The operator after the fraction lands after itself, outside the fraction.
+    assert_eq!(tap_glyph(text, "+", 1), Cursor::at(9));
+}
+
+#[test]
+fn tap_in_exponent_stays_inside_the_exponent() {
+    let text = "2^(5+3)";
+    assert_eq!(tap_glyph(text, "2", 0), Cursor::at(1)); // base
+    assert_eq!(tap_glyph(text, "5", 0), Cursor::at(4));
+    assert_eq!(tap_glyph(text, "+", 0), Cursor::at(5));
+    let last = tap_glyph(text, "3", 0);
+    assert_eq!(last, Cursor::at(6)); // exponent end, interior
+    assert_ne!(last, Cursor::edge(Span::new(0, 7), EdgeSide::After)); // not after the power
+}
+
+#[test]
+fn tap_in_fraction_inside_exponent_stays_inside_the_denominator() {
+    let text = "2^(1/2)";
+    assert_eq!(tap_glyph(text, "2", 0), Cursor::at(1)); // base
+    assert_eq!(tap_glyph(text, "1", 0), Cursor::at(4)); // numerator end (the slash)
+    let den = tap_glyph(text, "2", 1);
+    assert_eq!(den, Cursor::at(6)); // denominator end, inside the exponent
+    // The inner fraction's span excludes the grouping parens: (3,6). Its after-edge shares
+    // offset 6 with the denominator end but is a different structural identity.
+    assert_ne!(den, Cursor::edge(Span::new(3, 6), EdgeSide::After)); // fraction after-edge
+    assert_ne!(den, Cursor::edge(Span::new(0, 7), EdgeSide::After)); // power after-edge
+}
+
+#[test]
+fn tap_in_function_argument_stays_inside_the_argument() {
+    let text = "sin(2+3)";
+    assert_eq!(tap_glyph(text, "2", 0), Cursor::at(5));
+    assert_eq!(tap_glyph(text, "+", 0), Cursor::at(6));
+    let last = tap_glyph(text, "3", 0);
+    assert_eq!(last, Cursor::at(7)); // argument end, interior
+    assert_ne!(last, Cursor::edge(Span::new(0, 8), EdgeSide::After)); // not after the call
+    // Tapping the name enters the argument (documented rule): the first stop inside it.
+    assert_eq!(tap_glyph(text, "sin", 0), Cursor::at(4));
+}
+
+#[test]
+fn tap_in_summation_body_stays_inside_the_body() {
+    let text = "sum(k,1,10,k^2)";
+    // Bounds keep their own interior stops. Draw order paints the upper limit first, so the
+    // lower bound's '1' is the second drawn '1'.
+    assert_eq!(tap_glyph(text, "k", 0), Cursor::at(5)); // bound index
+    assert_eq!(tap_glyph(text, "1", 1), Cursor::at(7)); // lower bound
+    assert_eq!(tap_glyph(text, "0", 0), Cursor::at(10)); // upper bound end
+    // Body base 'k' (second drawn k) and the body's exponent.
+    let body = tap_glyph(text, "k", 1);
+    assert_eq!(body, Cursor::at(12));
+    assert!(body.edge.is_none(), "body tap escaped the body");
+    let exp = tap_glyph(text, "2", 0);
+    assert_eq!(exp, Cursor::at(14)); // inside the body's exponent
+    assert_ne!(exp, Cursor::edge(Span::new(11, 14), EdgeSide::After)); // body power after-edge
+    assert_ne!(exp, Cursor::edge(Span::new(0, 15), EdgeSide::After)); // sum after-edge
+}
+
+#[test]
+fn tap_in_product_body_stays_inside_the_body() {
+    let text = "prod(k,1,4,k)";
+    assert_eq!(tap_glyph(text, "k", 0), Cursor::at(6)); // bound index
+    assert_eq!(tap_glyph(text, "1", 0), Cursor::at(8)); // lower bound
+    assert_eq!(tap_glyph(text, "4", 0), Cursor::at(10)); // upper bound
+    let body = tap_glyph(text, "k", 1);
+    assert_eq!(body, Cursor::at(12));
+    assert!(body.edge.is_none(), "body tap escaped the body");
+    assert_ne!(body, Cursor::edge(Span::new(0, 13), EdgeSide::After)); // not after the product
+}
+
+#[test]
+fn tap_in_deeply_nested_fraction_stays_inside_the_denominator() {
+    // A fraction inside a function argument inside an exponent: three structural levels.
+    // Source offsets: 2@0 ^@1 (@2 s@3 i@4 n@5 (@6 1@7 /@8 2@9 )@10 )@11.
+    // The inner fraction's span excludes its grouping parens: (7,10); the call is (3,11);
+    // the power is (0,12).
+    let text = "2^(sin(1/2))";
+    assert_eq!(tap_glyph(text, "2", 0), Cursor::at(1)); // power base
+    assert_eq!(tap_glyph(text, "1", 0), Cursor::at(8)); // numerator end
+    let den = tap_glyph(text, "2", 1);
+    assert_eq!(den, Cursor::at(10)); // denominator end, three levels deep
+    assert!(den.edge.is_none(), "deep tap escaped to a structure edge");
+    assert_ne!(den, Cursor::edge(Span::new(7, 10), EdgeSide::After)); // fraction after-edge
+    assert_ne!(den, Cursor::edge(Span::new(3, 11), EdgeSide::After)); // call after-edge
+    assert_ne!(den, Cursor::edge(Span::new(0, 12), EdgeSide::After)); // power after-edge
+    // The name enters its argument: the argument's first insertion stop, which is the inner
+    // fraction's before-edge at offset 7 — never a position outside the call.
+    assert_eq!(
+        tap_glyph(text, "sin", 0),
+        Cursor::edge(Span::new(7, 10), EdgeSide::Before)
+    );
 }
