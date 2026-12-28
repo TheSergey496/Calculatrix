@@ -14,6 +14,8 @@ mod themes;
 
 #[cfg(test)]
 mod math_layout_tests;
+#[cfg(test)]
+mod math_layout_wrap_tests;
 
 fn main() {
     dioxus::launch(app::App);

@@ -199,17 +199,19 @@ svg.math-canvas { display: block; overflow: visible; fill: var(--text); }
     display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim);
 }
-/* The line grows with the layout's reported ascent/descent; beyond the cap it scrolls
-   (the existing overflow architecture) instead of compressing the mathematics or eating
-   the keyboard's half of the split. A plain line and the empty placeholder are both 1.6em
-   tall (the layout's ROOT_PAD matches this line-height), so the gap above the expression is
-   identical whether empty or typed. */
+/* The expression wraps to the line's content width (measured by the probes below and passed
+   to the layout engine), so it never scrolls horizontally: overflow-x is hidden and touch
+   panning is vertical-only. The line's height grows with the number of wrapped lines; beyond
+   the cap it scrolls vertically (never horizontally) instead of compressing the mathematics
+   or eating the keyboard's half of the split. A plain line and the empty placeholder are both
+   1.6em tall (the layout's ROOT_PAD matches this line-height), so the gap above the expression
+   is identical whether empty or typed. */
 .current-line {
-    display: block; min-height: 30px; cursor: text;
+    display: block; min-height: 30px; cursor: text; position: relative;
     font-family: var(--font-math); font-size: 22px; line-height: 1.6;
     max-height: 34vh; max-height: 34dvh;
-    overflow-x: auto; overflow-y: auto;
-    overscroll-behavior: contain; touch-action: pan-x pan-y;
+    overflow-x: hidden; overflow-y: auto;
+    overscroll-behavior: contain; touch-action: pan-y;
     scrollbar-width: thin; scrollbar-color: var(--thumb) var(--track);
 }
 .current-line::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -218,8 +220,19 @@ svg.math-canvas { display: block; overflow: visible; fill: var(--text); }
     background: var(--thumb); border-radius: 999px; border: 2px solid var(--track);
 }
 .current-line .math-row { font-size: 22px; }
-.current-line .math-canvas { cursor: text; }
+/* The bounded canvas already fits the content width; max-width is a sub-pixel safety net so
+   rounding can never produce horizontal overflow. */
+.current-line .math-canvas { cursor: text; max-width: 100%; }
 .current-error { margin-top: 4px; color: var(--danger); font-size: 13px; }
+
+/* Invisible viewport probes for the wrapping layout. The block probe spans the line's
+   content width (excluding any vertical scrollbar); the 1em probe reports the math font's
+   pixel size. Both are zero-height and inert, so they never affect layout or taps. */
+.line-measure { height: 0; visibility: hidden; pointer-events: none; }
+.em-measure {
+    position: absolute; top: 0; left: 0; width: 1em; height: 0;
+    visibility: hidden; pointer-events: none;
+}
 
 @keyframes caret-blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
 
@@ -370,9 +383,8 @@ svg.math-canvas { display: block; overflow: visible; fill: var(--text); }
 .key-overlay-option {
     width: 56px;
     height: 56px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    display: grid;
+    place-items: center;
     border-radius: 8px;
     font-size: 0.95rem;
     color: var(--overlay-fg);

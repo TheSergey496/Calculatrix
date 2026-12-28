@@ -23,8 +23,22 @@
 //! empty slots have a fixed minimum size. Moving the cursor therefore cannot move any glyph,
 //! bar or box — it only changes where the caret rectangle is recorded.
 //!
+//! ## Width-constrained wrapping
+//!
+//! [`layout_notation`] measures at the natural (unbounded) width and is used for passive history
+//! rows. [`layout_notation_within`] measures against an available width (in root em) and wraps
+//! the expression onto additional visual lines instead of overflowing horizontally. Wrapping is
+//! structural: rows break at legal mathematical boundaries (before/after binary operators,
+//! after commas, at whitespace and juxtaposition), never inside an indivisible token. Fractions
+//! keep their vertical bar; an over-wide fraction wraps its numerator and denominator
+//! independently above/below the same bar. Powers, calls, big operators and calculus structures
+//! wrap their interior slots while keeping their tightly coupled glyphs attached. The caret and
+//! hit regions are produced per visual line from the same boxes, so wrapping cannot desynchronise
+//! rendering, caret placement and touch hit-testing. Because the caret is layout-neutral, moving
+//! the cursor never changes a line break.
+//!
 //! This module contains no Dioxus imports: it is pure geometry, unit-tested without a DOM
-//! (`math_layout_tests.rs`).
+//! (`math_layout_tests.rs`, `math_layout_wrap_tests.rs`).
 
 use calc_application::{Function, Notation, Span, StructKind, TokenClass, span_of};
 
@@ -90,6 +104,14 @@ pub const CARET_WIDTH: f64 = 0.09;
 /// editor's `line-height: 1.6` empty-placeholder line box, so the editor's height and top gap
 /// do not change when the first character is typed.
 pub const ROOT_PAD: f64 = 0.3;
+/// Vertical gap between wrapped visual lines of a row, at the row's font size.
+pub const LINE_GAP: f64 = 0.35;
+
+/// Tolerance for width comparisons during wrapping (floating-point dust only).
+const WRAP_EPS: f64 = 1e-9;
+/// Tolerance for merging touching glyph boxes into one visual line (e.g. an exponent whose
+/// bottom meets its base's top).
+const LINE_MERGE_EPS: f64 = 1e-6;
 
 // ---------------------------------------------------------------------------
 // Shared geometry types
@@ -118,6 +140,11 @@ impl Rect {
     #[must_use]
     pub fn contains(self, x: f64, y: f64) -> bool {
         x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+
+    #[must_use]
+    pub const fn scaled(self, s: f64) -> Self {
+        Self::at(self.x * s, self.y * s, self.width * s, self.height * s)
     }
 }
 
@@ -160,6 +187,13 @@ impl HitRegion {
         self.children = self.children.into_iter().map(|c| c.shifted(dx, dy)).collect();
         self
     }
+
+    #[must_use]
+    pub fn scaled(mut self, s: f64) -> Self {
+        self.rect = self.rect.scaled(s);
+        self.children = self.children.into_iter().map(|c| c.scaled(s)).collect();
+        self
+    }
 }
 
 /// One positioned glyph run. `baseline` is the final alphabetic baseline in layout
@@ -197,6 +231,20 @@ impl Draw {
             Self::SlotOutline(rect) => Self::SlotOutline(rect.shifted(dx, dy)),
         }
     }
+
+    #[must_use]
+    pub fn scaled(self, s: f64) -> Self {
+        match self {
+            Self::Glyph(glyph) => Self::Glyph(Glyph {
+                x_center: glyph.x_center * s,
+                baseline: glyph.baseline * s,
+                size: glyph.size * s,
+                ..glyph
+            }),
+            Self::Bar(rect) => Self::Bar(rect.scaled(s)),
+            Self::SlotOutline(rect) => Self::SlotOutline(rect.scaled(s)),
+        }
+    }
 }
 
 /// The complete shared layout of one notation tree: dimensions, display list, caret geometry
@@ -228,6 +276,19 @@ impl MathLayout {
     pub fn hit_test(&self, x: f64, y: f64) -> HitAction {
         self.hit.hit_test(x, y).unwrap_or(self.hit.action)
     }
+
+    /// Uniformly scale the whole layout (used only as a degenerate-viewport safety net so the
+    /// reported width can never exceed the available width).
+    #[must_use]
+    pub fn scaled(mut self, s: f64) -> Self {
+        self.width *= s;
+        self.ascent *= s;
+        self.descent *= s;
+        self.draws = self.draws.into_iter().map(|d| d.scaled(s)).collect();
+        self.caret = self.caret.map(|r| r.scaled(s));
+        self.hit = self.hit.scaled(s);
+        self
+    }
 }
 
 /// Lay out a notation tree at the root font size. Pure and deterministic: the same tree
@@ -245,6 +306,31 @@ pub fn layout_notation(node: &Notation) -> MathLayout {
     }
 }
 
+/// Lay out a notation tree constrained to `max_width` root em, wrapping onto additional visual
+/// lines instead of overflowing horizontally. The reported width never exceeds `max_width`.
+/// Deterministic and caret-neutral: moving the cursor cannot change a line break.
+#[must_use]
+pub fn layout_notation_within(node: &Notation, max_width: f64) -> MathLayout {
+    let budget = (max_width - 2.0 * ROOT_PAD).max(ADVANCE);
+    let piece = fit(node_piece_within(node, 1.0, budget), budget);
+    let piece = piece.shifted(ROOT_PAD, ROOT_PAD);
+    let layout = MathLayout {
+        width: piece.width + 2.0 * ROOT_PAD,
+        ascent: piece.ascent + ROOT_PAD,
+        descent: piece.descent + ROOT_PAD,
+        draws: piece.draws,
+        caret: piece.caret,
+        hit: piece.hit,
+    };
+    // Degenerate-viewport safety net: even a sub-1em container must not overflow.
+    if layout.width > max_width && max_width > 0.0 {
+        let layout_width = layout.width;
+        layout.scaled(max_width / layout_width)
+    } else {
+        layout
+    }
+}
+
 /// The empty-editor placeholder: a "0" followed by the caret, laid out with exactly the same
 /// root metrics as a real expression. Rendering it through the same engine guarantees the
 /// editor's height and top gap are identical before and after the first character is typed.
@@ -258,6 +344,124 @@ pub fn placeholder_layout() -> MathLayout {
         atomic: false,
     };
     layout_notation(&Notation::Row(vec![zero, Notation::Caret]))
+}
+
+// ---------------------------------------------------------------------------
+// Visual lines and vertical caret navigation (derived from the rendered hit geometry)
+// ---------------------------------------------------------------------------
+
+/// Direction for visual-line caret navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalDirection {
+    Up,
+    Down,
+}
+
+/// Collect the leaf hit regions (painted glyphs, slot outlines, delimiters, big-operator
+/// bands) — the same regions the renderer projects as tap targets. Zero-area regions (empty
+/// rows, the caret) are skipped.
+fn collect_leaves(region: &HitRegion, out: &mut Vec<(Rect, HitAction)>) {
+    if region.children.is_empty() {
+        if region.rect.width > WRAP_EPS && region.rect.height > WRAP_EPS {
+            out.push((region.rect, region.action));
+        }
+    } else {
+        for child in &region.children {
+            collect_leaves(child, out);
+        }
+    }
+}
+
+struct LineGroup {
+    band: Rect,
+    members: Vec<(Rect, HitAction)>,
+}
+
+/// Group leaf regions into visual lines by vertical overlap. Touching boxes merge (an exponent
+/// whose bottom meets its base's top stays on the base's line); separated boxes (wrapped lines,
+/// numerator vs denominator, stacked limits) form distinct lines.
+fn line_groups(layout: &MathLayout) -> Vec<LineGroup> {
+    let mut leaves = Vec::new();
+    collect_leaves(&layout.hit, &mut leaves);
+    leaves.sort_by(|left, right| {
+        left.0.y.total_cmp(&right.0.y).then(left.0.x.total_cmp(&right.0.x))
+    });
+    let mut groups: Vec<LineGroup> = Vec::new();
+    for (rect, action) in leaves {
+        if let Some(group) = groups.last_mut()
+            && rect.y <= group.band.y + group.band.height + LINE_MERGE_EPS
+        {
+            let bottom = (group.band.y + group.band.height).max(rect.y + rect.height);
+            let left_x = group.band.x.min(rect.x);
+            let right = (group.band.x + group.band.width).max(rect.x + rect.width);
+            group.band = Rect::at(left_x, group.band.y, right - left_x, bottom - group.band.y);
+            group.members.push((rect, action));
+            continue;
+        }
+        groups.push(LineGroup { band: rect, members: vec![(rect, action)] });
+    }
+    groups
+}
+
+/// The visual line bands of a layout, top to bottom, derived from the rendered geometry. A
+/// single-line expression reports one band; a wrapped row reports one band per line.
+#[must_use]
+pub fn visual_lines(layout: &MathLayout) -> Vec<Rect> {
+    line_groups(layout).into_iter().map(|group| group.band).collect()
+}
+
+fn action_key(action: HitAction) -> (u8, usize, usize) {
+    match action {
+        HitAction::AfterSymbol(span) => (0, span.start, span.end),
+        HitAction::Offset(offset) => (1, offset, 0),
+    }
+}
+
+/// The tap action that places the caret at the visually corresponding position on the adjacent
+/// visual line, or `None` when there is no such line (clamp). Uses the same hit-region geometry
+/// as rendering and touch hit-testing, so the resulting caret is always a canonical position.
+#[must_use]
+pub fn vertical_step(layout: &MathLayout, direction: VerticalDirection) -> Option<HitAction> {
+    let caret = layout.caret?;
+    let caret_x = caret.x + caret.width / 2.0;
+    let caret_top = caret.y;
+    let caret_bottom = caret.y + caret.height;
+    let groups = line_groups(layout);
+    let mut best: Option<(f64, f64, f64, (u8, usize, usize), HitAction)> = None;
+    for group in &groups {
+        let line_dist = match direction {
+            VerticalDirection::Up => caret_top - (group.band.y + group.band.height),
+            VerticalDirection::Down => group.band.y - caret_bottom,
+        };
+        if line_dist < -LINE_MERGE_EPS {
+            continue; // overlaps the caret's own line band
+        }
+        let line_dist = line_dist.max(0.0);
+        for (rect, action) in &group.members {
+            let h_dist = if caret_x < rect.x {
+                rect.x - caret_x
+            } else if caret_x > rect.x + rect.width {
+                caret_x - (rect.x + rect.width)
+            } else {
+                0.0
+            };
+            let key = (line_dist, h_dist, rect.x, action_key(*action));
+            let replace = match &best {
+                None => true,
+                Some(best_key) => {
+                    key.0.total_cmp(&best_key.0)
+                        .then(key.1.total_cmp(&best_key.1))
+                        .then(key.2.total_cmp(&best_key.2))
+                        .then(key.3.cmp(&best_key.3))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if replace {
+                best = Some((key.0, key.1, key.2, key.3, *action));
+            }
+        }
+    }
+    best.map(|chosen| chosen.4)
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +507,18 @@ impl Piece {
         self.draws = self.draws.into_iter().map(|d| d.shifted(dx, dy)).collect();
         self.caret = self.caret.map(|rect| rect.shifted(dx, dy));
         self.hit = self.hit.shifted(dx, dy);
+        self
+    }
+
+    /// Uniformly scale a measured piece (used to fit an indivisible over-wide token, and as a
+    /// degenerate-viewport safety net). Glyph `stretch` is a ratio and is preserved.
+    fn scaled(mut self, s: f64) -> Self {
+        self.width *= s;
+        self.ascent *= s;
+        self.descent *= s;
+        self.draws = self.draws.into_iter().map(|d| d.scaled(s)).collect();
+        self.caret = self.caret.map(|r| r.scaled(s));
+        self.hit = self.hit.scaled(s);
         self
     }
 }
@@ -687,23 +903,89 @@ fn stretch_parens(pieces: &mut [Piece], parens: &[Option<(bool, Span)>], size: f
     }
 }
 
-/// A horizontal row: one shared baseline, operator spacing between operands, stretched
-/// paren pairs, and a caret recorded at the insertion pen position with the row's own height.
-fn row_piece(parts: &[Notation], size: f64) -> Piece {
+/// Stretch one delimiter to the ascent/descent of `pieces[lo..hi]`, preserving its caret side.
+fn stretch_delim(
+    pieces: &mut [Piece],
+    parens: &[Option<(bool, Span)>],
+    idx: usize,
+    lo: usize,
+    hi: usize,
+    size: f64,
+) {
+    let Some((is_open, span)) = parens[idx] else { return };
+    let inner_ascent = pieces[lo..hi].iter().fold(0.0, |acc: f64, p| acc.max(p.ascent));
+    let inner_descent = pieces[lo..hi].iter().fold(0.0, |acc: f64, p| acc.max(p.descent));
+    if inner_ascent <= TEXT_ASCENT * size && inner_descent <= TEXT_DESCENT * size {
+        return;
+    }
+    let text = if is_open { "(" } else { ")" };
+    let caret = pieces[idx].caret;
+    let mut new = delimiter_piece(
+        text,
+        inner_ascent,
+        inner_descent,
+        size,
+        HitAction::AfterSymbol(span),
+        Some(span),
+    );
+    new.caret = stretch_caret(caret, new.width, new.height(), size);
+    pieces[idx] = new;
+}
+
+/// Paren stretching for a wrapped row. A single line uses the exact historical behaviour. In a
+/// multi-line row, a pair that spans lines stretches each delimiter to the tall content on its
+/// own line (an unmatched open stretches over the rest of its line; an unmatched close over the
+/// preceding part of its line), so continuation lines keep sensible delimiter heights.
+fn stretch_parens_segment(
+    pieces: &mut [Piece],
+    parens: &[Option<(bool, Span)>],
+    size: f64,
+    multiline: bool,
+) {
+    if !multiline {
+        stretch_parens(pieces, parens, size);
+        return;
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    for index in 0..pieces.len() {
+        match parens[index] {
+            Some((true, _)) => stack.push(index),
+            Some((false, _)) => {
+                let open = stack.pop();
+                let lo = open.map_or(0, |o| o + 1);
+                stretch_delim(pieces, parens, index, lo, index, size);
+                if let Some(o) = open {
+                    stretch_delim(pieces, parens, o, o + 1, index, size);
+                }
+            }
+            None => {}
+        }
+    }
+    for open in stack {
+        let end = pieces.len();
+        stretch_delim(pieces, parens, open, open + 1, end, size);
+    }
+}
+
+/// Measure a row's parts exactly as the natural renderer does: one piece per non-caret part,
+/// binary-operator spacing from the original neighbours, paren flags, and the index of the
+/// first direct caret (count of non-caret pieces before it). Shared by `row_piece` and
+/// `wrap_row` so per-part geometry is identical whether or not the row wraps.
+fn measure_row_parts(
+    parts: &[Notation],
+    size: f64,
+) -> (Vec<Piece>, Vec<Option<(bool, Span)>>, Option<usize>) {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut parens: Vec<Option<(bool, Span)>> = Vec::new();
-    let mut caret_pen = None;
-    let mut pen = 0.0;
+    let mut caret_index = None;
     for (index, part) in parts.iter().enumerate() {
         if matches!(part, Notation::Caret) {
-            if caret_pen.is_none() {
-                caret_pen = Some(pen);
+            if caret_index.is_none() {
+                caret_index = Some(pieces.len());
             }
             continue;
         }
         let paren = sole_paren(part);
-        // Lay the child out normally first so any caret it wraps is preserved; then add
-        // operator spacing around it (spacing depends only on neighbours, never the caret).
         let piece = node_piece(part, size);
         let piece = if sole_operator(part).is_some() {
             let left = if prev_operand(parts, index) { OP_SPACING * size } else { 0.0 };
@@ -712,13 +994,21 @@ fn row_piece(parts: &[Notation], size: f64) -> Piece {
         } else {
             piece
         };
-        pen += piece.width;
         pieces.push(piece);
         parens.push(paren);
     }
+    (pieces, parens, caret_index)
+}
+
+/// A horizontal row: one shared baseline, operator spacing between operands, stretched
+/// paren pairs, and a caret recorded at the insertion pen position with the row's own height.
+fn row_piece(parts: &[Notation], size: f64) -> Piece {
+    let (mut pieces, parens, caret_index) = measure_row_parts(parts, size);
+    let pen: Option<f64> =
+        caret_index.map(|c| pieces.iter().take(c).map(|p| p.width).sum());
     stretch_parens(&mut pieces, &parens, size);
     let mut piece = hstack(pieces, size, row_fallback(parts));
-    if let Some(x) = caret_pen {
+    if let Some(x) = pen {
         let width = CARET_WIDTH * size;
         piece.caret = Some(Rect::at(x - width / 2.0, 0.0, width, piece.height()));
     }
@@ -728,12 +1018,11 @@ fn row_piece(parts: &[Notation], size: f64) -> Piece {
 /// An editable slot: a filled slot keeps its content's geometry and taps on its background go
 /// to its end; an empty slot gets the fixed minimum box and taps go to its insertion offset.
 /// `fallback` is a point span at the slot's hole for when the editing layer dropped the empty
-/// text (so it carries no span of its own).
-fn slot_piece(slot: &Notation, size: f64, fallback: Span) -> Piece {
+/// text (so it carries no span of its own). Shared by the natural and bounded slot measurers.
+fn slot_piece_from(inner: Piece, slot: &Notation, size: f64, fallback: Span) -> Piece {
     let region = span_of(slot);
     let start = region.map_or(fallback.start, |s| s.start);
     let end = region.map_or(fallback.end, |s| s.end);
-    let inner = node_piece(slot, size);
     if is_empty(slot) {
         let mut piece = if inner.draws.iter().any(|d| matches!(d, Draw::SlotOutline(_))) {
             inner
@@ -771,6 +1060,14 @@ fn slot_piece(slot: &Notation, size: f64, fallback: Span) -> Piece {
             hit: HitRegion { rect, action: HitAction::Offset(end), children: vec![inner.hit] },
         }
     }
+}
+
+fn slot_piece(slot: &Notation, size: f64, fallback: Span) -> Piece {
+    slot_piece_from(node_piece(slot, size), slot, size, fallback)
+}
+
+fn slot_piece_within(slot: &Notation, size: f64, fallback: Span, budget: f64) -> Piece {
+    slot_piece_from(node_piece_within(slot, size, budget), slot, size, fallback)
 }
 
 /// Fallback hole offsets for comma-separated slots in source order. When a slot's empty text
@@ -896,9 +1193,9 @@ fn power_piece(slots: &[Notation], span: Span, size: f64) -> Piece {
     attach_script(base, exponent, size, sup_size, HitAction::AfterSymbol(span))
 }
 
-fn call_piece(function: Function, slots: &[Notation], span: Span, size: f64) -> Piece {
-    // Tapping the name enters the argument (the documented tap rule): the name occupies the
-    // canonical spelled prefix of the structure's span.
+/// A named call: name + delimiters around an already-measured argument. Shared by the natural
+/// and bounded call measurers so the name never separates from its argument.
+fn compose_call(function: Function, arg: Piece, span: Span, size: f64) -> Piece {
     let name_span = Span::new(span.start, span.start + function.name().len());
     let name = glyph_piece(
         function.glyph(),
@@ -909,8 +1206,6 @@ fn call_piece(function: Function, slots: &[Notation], span: Span, size: f64) -> 
         0.0,
         CALL_GAP * size,
     );
-    let hole = span.start + function.name().len() + 1;
-    let arg = slot_piece(slot_at(slots, 0), size, Span::new(hole, hole));
     let open = delimiter_piece(
         "(",
         arg.ascent,
@@ -928,6 +1223,12 @@ fn call_piece(function: Function, slots: &[Notation], span: Span, size: f64) -> 
         None,
     );
     hstack(vec![name, open, arg, close], size, HitAction::AfterSymbol(span))
+}
+
+fn call_piece(function: Function, slots: &[Notation], span: Span, size: f64) -> Piece {
+    let hole = span.start + function.name().len() + 1;
+    let arg = slot_piece(slot_at(slots, 0), size, Span::new(hole, hole));
+    compose_call(function, arg, span, size)
 }
 
 /// The Σ/∏ symbol with its ink centred on the math axis, independent of its limits.
@@ -958,16 +1259,18 @@ fn bigop_symbol_piece(symbol: &str, size: f64, action: HitAction) -> Piece {
     }
 }
 
-fn bigop_piece(sum: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
-    let action = HitAction::AfterSymbol(span);
+/// The scripts column (symbol + lower row) and its width, from already-measured index/lower
+/// slots and the upper slot's width. The upper piece itself is assembled separately so it is
+/// never moved twice.
+fn bigop_column(
+    sum: bool,
+    index: Piece,
+    lower: Piece,
+    upper_width: f64,
+    size: f64,
+    action: HitAction,
+) -> (Piece, Piece, f64) {
     let limit = limit_size(size);
-    // "sum(" / "prod(" opening spellings; slots are comma-separated in source order.
-    let points = ordered_slot_points(slots, span, if sum { 4 } else { 5 });
-    let point = |i: usize| points.get(i).copied().unwrap_or(span);
-    let index = slot_piece(slot_at(slots, 0), limit, point(0));
-    let lower = slot_piece(slot_at(slots, 1), limit, point(1));
-    let upper = slot_piece(slot_at(slots, 2), limit, point(2));
-    let body = slot_piece(slot_at(slots, 3), size, point(3));
     let equals = glyph_piece(
         "=",
         Some(TokenClass::Operator),
@@ -979,8 +1282,21 @@ fn bigop_piece(sum: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
     );
     let lower_row = hstack(vec![index, equals, lower], limit, action);
     let symbol = bigop_symbol_piece(if sum { "\u{2211}" } else { "\u{220f}" }, size, action);
+    let column_width = upper_width.max(symbol.width).max(lower_row.width);
+    (symbol, lower_row, column_width)
+}
 
-    let column_width = upper.width.max(symbol.width).max(lower_row.width);
+/// Assemble a big operator from its column parts and an already-measured body. Each part owns
+/// its own vertical band so taps route correctly between limits, symbol and body.
+fn assemble_bigop(
+    symbol: Piece,
+    lower_row: Piece,
+    upper: Piece,
+    body: Piece,
+    column_width: f64,
+    size: f64,
+    action: HitAction,
+) -> Piece {
     let gap = BIGOP_GAP * size;
     let column_ascent = symbol.ascent + gap + upper.height();
     let column_descent = symbol.descent + gap + lower_row.height();
@@ -1011,8 +1327,6 @@ fn bigop_piece(sum: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
     let mut draws = Vec::new();
     let mut caret = None;
     let mut children = Vec::new();
-    // Each part owns its own vertical band (not the full height): the stacked scripts share a
-    // column, so full-height wrappers would overlap and misroute taps between limits/symbol.
     for (part, x, y, w) in [
         (upper, upper_x, upper_y, upper_w),
         (symbol, symbol_x, symbol_y, symbol_w),
@@ -1045,16 +1359,34 @@ fn bigop_piece(sum: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
     }
 }
 
-fn derivative_piece(partial: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
+fn bigop_piece(sum: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
     let action = HitAction::AfterSymbol(span);
+    let limit = limit_size(size);
+    let points = ordered_slot_points(slots, span, if sum { 4 } else { 5 });
+    let point = |i: usize| points.get(i).copied().unwrap_or(span);
+    let index = slot_piece(slot_at(slots, 0), limit, point(0));
+    let lower = slot_piece(slot_at(slots, 1), limit, point(1));
+    let upper = slot_piece(slot_at(slots, 2), limit, point(2));
+    let body = slot_piece(slot_at(slots, 3), size, point(3));
+    let (symbol, lower_row, column_width) =
+        bigop_column(sum, index, lower, upper.width, size, action);
+    assemble_bigop(symbol, lower_row, upper, body, column_width, size, action)
+}
+
+/// The d-order fraction of a derivative (numerator and denominator), from the slots.
+fn derivative_fraction(
+    partial: bool,
+    slots: &[Notation],
+    span: Span,
+    size: f64,
+    action: HitAction,
+) -> Piece {
     let d = if partial { "\u{2202}" } else { "d" };
     let sup_size = script_size(size);
     let has_order = slots.len() >= 3;
     let variable = slot_piece(slot_at(slots, 0), size, span);
     let order =
         if has_order { Some(slot_piece(slot_at(slots, 1), sup_size, span)) } else { None };
-    let operand = slot_piece(slot_at(slots, if has_order { 2 } else { 1 }), size, span);
-
     let num_base = glyph_piece(d, Some(TokenClass::Function), size, action, None, 0.0, 0.0);
     let num = match order.clone() {
         Some(order) => attach_script(num_base, order, size, sup_size, action),
@@ -1068,8 +1400,6 @@ fn derivative_piece(partial: bool, slots: &[Notation], span: Span, size: f64) ->
         size,
         action,
     );
-    // The order is shown in both numerator and denominator; the caret lives at the first
-    // (numerator) occurrence only.
     let den_order = order.map(|mut piece| {
         piece.caret = None;
         piece
@@ -1078,22 +1408,39 @@ fn derivative_piece(partial: bool, slots: &[Notation], span: Span, size: f64) ->
         Some(order) => attach_script(den_base, order, size, sup_size, action),
         None => den_base,
     };
-    let fraction = fraction_from_pieces(num, den, size, action);
+    fraction_from_pieces(num, den, size, action)
+}
+
+/// A derivative: its d-fraction followed by delimiters around an already-measured operand.
+fn compose_derivative(fraction: Piece, operand: Piece, size: f64, action: HitAction) -> Piece {
     let open = delimiter_piece("(", operand.ascent, operand.descent, size, action, None);
     let close = delimiter_piece(")", operand.ascent, operand.descent, size, action, None);
     hstack(vec![fraction, open, operand, close], size, action)
 }
 
-fn differential_piece(slots: &[Notation], span: Span, size: f64) -> Piece {
+fn derivative_piece(partial: bool, slots: &[Notation], span: Span, size: f64) -> Piece {
     let action = HitAction::AfterSymbol(span);
+    let fraction = derivative_fraction(partial, slots, span, size, action);
+    let has_order = slots.len() >= 3;
+    let operand = slot_piece(slot_at(slots, if has_order { 2 } else { 1 }), size, span);
+    compose_derivative(fraction, operand, size, action)
+}
+
+/// A differential `d` followed by an already-measured variable slot.
+fn compose_differential(variable: Piece, size: f64, action: HitAction) -> Piece {
     hstack(
         vec![
             glyph_piece("d", Some(TokenClass::Function), size, action, None, 0.0, 0.0),
-            slot_piece(slot_at(slots, 0), size, span),
+            variable,
         ],
         size,
         action,
     )
+}
+
+fn differential_piece(slots: &[Notation], span: Span, size: f64) -> Piece {
+    let action = HitAction::AfterSymbol(span);
+    compose_differential(slot_piece(slot_at(slots, 0), size, span), size, action)
 }
 
 fn node_piece(node: &Notation, size: f64) -> Piece {
@@ -1122,4 +1469,541 @@ fn node_piece(node: &Notation, size: f64) -> Piece {
             piece
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Width-constrained wrapping engine
+// ---------------------------------------------------------------------------
+
+/// Uniformly fit a piece into `budget` (last-resort safety net; preserves proportions).
+fn fit(piece: Piece, budget: f64) -> Piece {
+    if piece.width > budget + WRAP_EPS && piece.width > 0.0 {
+        let piece_width = piece.width;
+        piece.scaled(budget / piece_width)
+    } else {
+        piece
+    }
+}
+
+/// Measure a node against an available width (root em at the current scale). If the natural
+/// measurement fits, it is returned unchanged; otherwise the node wraps structurally.
+fn node_piece_within(node: &Notation, size: f64, budget: f64) -> Piece {
+    let natural = node_piece(node, size);
+    if natural.width <= budget + WRAP_EPS {
+        return natural;
+    }
+    match node {
+        Notation::Row(parts) => wrap_row(parts, size, budget),
+        Notation::Fraction { numerator, denominator, span, slash } => {
+            let pad = FRAC_PAD_X * size;
+            let side = FRAC_SIDE * size;
+            let content = (budget - 2.0 * pad - 2.0 * side).max(ADVANCE * size);
+            let num = slot_piece_within(numerator, size, Span::new(*slash, *slash), content);
+            let den =
+                slot_piece_within(denominator, size, Span::new(slash + 1, slash + 1), content);
+            let piece = fraction_from_pieces(num, den, size, HitAction::AfterSymbol(*span));
+            fit(piece, budget)
+        }
+        Notation::Structured { kind, slots, span } => match *kind {
+            StructKind::Call(function) => call_within(function, slots, *span, size, budget),
+            StructKind::Power => power_within(slots, *span, size, budget),
+            StructKind::Sum => bigop_within(true, slots, *span, size, budget),
+            StructKind::Prod => bigop_within(false, slots, *span, size, budget),
+            StructKind::Derivative { partial } => {
+                derivative_within(partial, slots, *span, size, budget)
+            }
+            StructKind::Differential => differential_within(slots, *span, size, budget),
+        },
+        Notation::Text { .. } => fit(natural, budget),
+        Notation::Caret => natural,
+    }
+}
+
+/// Edge kind of a part for break decisions (distinguishes comma and close paren).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PEdge {
+    Space,
+    Operator,
+    Comma,
+    Open,
+    Close,
+    Operand,
+}
+
+fn leaf_edge(node: &Notation, last: bool) -> Option<PEdge> {
+    match node {
+        Notation::Caret => None,
+        Notation::Row(parts) => {
+            if last {
+                parts.iter().rev().find_map(|part| leaf_edge(part, true))
+            } else {
+                parts.iter().find_map(|part| leaf_edge(part, false))
+            }
+        }
+        Notation::Text { text, class, .. } => Some(match class {
+            TokenClass::Whitespace => PEdge::Space,
+            TokenClass::Operator if text == "," => PEdge::Comma,
+            TokenClass::Operator => PEdge::Operator,
+            TokenClass::Paren if text == "(" => PEdge::Open,
+            TokenClass::Paren if text == ")" => PEdge::Close,
+            _ => PEdge::Operand,
+        }),
+        _ => Some(PEdge::Operand),
+    }
+}
+
+/// Flatten transparent rows into effective leaves (skipping carets), without descending into
+/// fractions/structured nodes (their slots are separate containers).
+fn effective_leaves<'a>(node: &'a Notation, out: &mut Vec<&'a Notation>) {
+    match node {
+        Notation::Row(parts) => {
+            for part in parts {
+                effective_leaves(part, out);
+            }
+        }
+        Notation::Caret => {}
+        other => out.push(other),
+    }
+}
+
+struct PartInfo {
+    first: PEdge,
+    last: PEdge,
+    /// Some when every effective leaf is text of one class with contiguous spans: an
+    /// indivisible token run that may merge with an adjacent same-class run.
+    pure: Option<(TokenClass, Span)>,
+    /// Contains a fraction/structured leaf (an over-wide cluster recurses rather than scales).
+    has_structure: bool,
+}
+
+fn part_info(node: &Notation) -> PartInfo {
+    let first = leaf_edge(node, false).unwrap_or(PEdge::Operand);
+    let last = leaf_edge(node, true).unwrap_or(PEdge::Operand);
+    let mut leaves = Vec::new();
+    effective_leaves(node, &mut leaves);
+    let pure = (|| {
+        let (class0, span0) = match leaves.first()? {
+            Notation::Text { class, span, .. } => (*class, *span),
+            _ => return None,
+        };
+        let start = span0.start;
+        let mut end = span0.end;
+        for leaf in &leaves[1..] {
+            match leaf {
+                Notation::Text { class, span, .. } if *class == class0 && span.start == end => {
+                    end = span.end;
+                }
+                _ => return None,
+            }
+        }
+        Some((class0, Span::new(start, end)))
+    })();
+    let has_structure = leaves.iter().any(|leaf| structure_span(leaf).is_some());
+    PartInfo { first, last, pure, has_structure }
+}
+
+/// Whether an operand edge precedes `index` (ignoring whitespace): distinguishes binary from
+/// unary operators so a unary sign never orphans at a line break.
+fn has_operand_before(infos: &[PartInfo], index: usize) -> bool {
+    infos[..index]
+        .iter()
+        .rev()
+        .find(|info| info.last != PEdge::Space)
+        .is_some_and(|info| info.last == PEdge::Operand)
+}
+
+/// Whether parts `prev` and `next` (adjacent, non-caret) must stay in one cluster.
+fn must_merge(infos: &[PartInfo], prev: usize, next: usize) -> bool {
+    if let (Some((class_prev, span_prev)), Some((class_next, span_next))) =
+        (infos[prev].pure, infos[next].pure)
+        && class_prev == class_next
+        && span_prev.end == span_next.start
+    {
+        return true;
+    }
+    if infos[next].first == PEdge::Comma || infos[next].first == PEdge::Close {
+        return true;
+    }
+    if infos[prev].last == PEdge::Operator && !has_operand_before(infos, prev) {
+        return true;
+    }
+    if infos[prev].last == PEdge::Open && infos[next].first == PEdge::Close {
+        return true;
+    }
+    false
+}
+
+/// Whether a line may break between the cluster ending at part `left` and the cluster starting
+/// at part `right`.
+fn can_break(infos: &[PartInfo], left: usize, right: usize) -> bool {
+    let last = infos[left].last;
+    let first = infos[right].first;
+    if last == PEdge::Space || first == PEdge::Space {
+        return true;
+    }
+    if first == PEdge::Operator {
+        return true;
+    }
+    if first == PEdge::Comma {
+        return false;
+    }
+    if last == PEdge::Comma {
+        return true;
+    }
+    if last == PEdge::Operator && has_operand_before(infos, left) {
+        return true;
+    }
+    if last == PEdge::Open {
+        return true;
+    }
+    if first == PEdge::Close {
+        return true;
+    }
+    if last == PEdge::Operand && first == PEdge::Open {
+        return true;
+    }
+    if last == PEdge::Close && first == PEdge::Operand {
+        return true;
+    }
+    false
+}
+
+/// Group adjacent parts into indivisible clusters (tokens, structures, bound unary signs).
+fn cluster_parts(infos: &[PartInfo]) -> Vec<(usize, usize)> {
+    let mut clusters = Vec::new();
+    let mut start = 0;
+    while start < infos.len() {
+        let mut end = start + 1;
+        while end < infos.len() && must_merge(infos, end - 1, end) {
+            end += 1;
+        }
+        clusters.push((start, end));
+        start = end;
+    }
+    clusters
+}
+
+/// Resolve a cluster that is wider than the budget even on a line of its own: recurse into
+/// structures/composite rows, or fit-scale an indivisible token. Never splits a token.
+fn resolve_overlong(
+    pieces: &mut [Piece],
+    leaves: &[&Notation],
+    infos: &[PartInfo],
+    start: usize,
+    end: usize,
+    size: f64,
+    budget: f64,
+) {
+    if start + 1 == end {
+        if infos[start].pure.is_none() {
+            pieces[start] = node_piece_within(leaves[start], size, budget);
+        } else {
+            let width = pieces[start].width;
+            if width > 0.0 {
+                pieces[start] = pieces[start].clone().scaled(budget / width);
+            }
+        }
+        return;
+    }
+    let structure: Vec<usize> =
+        (start..end).filter(|&index| infos[index].has_structure).collect();
+    if structure.is_empty() {
+        let width: f64 = pieces[start..end].iter().map(|piece| piece.width).sum();
+        if width > 0.0 {
+            let scale = budget / width;
+            for piece in &mut pieces[start..end] {
+                *piece = piece.clone().scaled(scale);
+            }
+        }
+        return;
+    }
+    let fixed: f64 = (start..end)
+        .filter(|index| !infos[*index].has_structure)
+        .map(|index| pieces[index].width)
+        .sum();
+    let share_count = structure.iter().fold(0.0, |acc: f64, _| acc + 1.0);
+    let share = ((budget - fixed) / share_count).max(ADVANCE * size);
+    for index in structure {
+        pieces[index] = node_piece_within(leaves[index], size, share);
+    }
+    let width: f64 = pieces[start..end].iter().map(|piece| piece.width).sum();
+    if width > budget + WRAP_EPS && width > 0.0 {
+        let scale = budget / width;
+        for piece in &mut pieces[start..end] {
+            *piece = piece.clone().scaled(scale);
+        }
+    }
+}
+
+/// Greedily pack clusters into lines at legal break opportunities, cutting at the last legal
+/// opportunity before overflow. Every cluster already fits the budget on its own.
+fn pack_clusters(widths: &[f64], breakable: &[bool], budget: f64) -> Vec<(usize, usize)> {
+    let count = widths.len();
+    let mut prefix = vec![0.0; count + 1];
+    for index in 0..count {
+        prefix[index + 1] = prefix[index] + widths[index];
+    }
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut last_break: Option<usize> = None;
+    for index in 0..count {
+        let width_before = prefix[index] - prefix[start];
+        if index > start && width_before + widths[index] > budget + WRAP_EPS {
+            let cut = if breakable[index] { index } else { last_break.unwrap_or(index) };
+            lines.push((start, cut));
+            start = cut;
+            last_break = None;
+        }
+        if breakable[index] && index > start {
+            last_break = Some(index);
+        }
+    }
+    lines.push((start, count));
+    lines
+}
+
+/// Stack visual lines: the first line's baseline is the piece baseline; later lines hang below
+/// with `LINE_GAP`. Each line keeps its own caret band and hit sub-tree, so caret geometry and
+/// touch hit-testing work on every wrapped line.
+fn vstack_lines(lines: Vec<Piece>, size: f64, action: HitAction) -> Piece {
+    if lines.len() == 1 {
+        return lines.into_iter().next().unwrap();
+    }
+    let gap = LINE_GAP * size;
+    let width = lines.iter().fold(0.0, |acc: f64, piece| acc.max(piece.width));
+    let first_ascent = lines[0].ascent;
+    let mut draws = Vec::new();
+    let mut caret = None;
+    let mut children = Vec::new();
+    let mut y = 0.0;
+    for line in lines {
+        let height = line.height();
+        let line_action = line.hit.action;
+        let line = line.shifted(0.0, y);
+        draws.extend(line.draws);
+        if caret.is_none() {
+            caret = line.caret;
+        }
+        children.push(HitRegion {
+            rect: Rect::at(0.0, y, width, height),
+            action: line_action,
+            children: vec![line.hit],
+        });
+        y += height + gap;
+    }
+    let total = y - gap;
+    let ascent = first_ascent;
+    let descent = total - ascent;
+    Piece {
+        width,
+        ascent,
+        descent,
+        draws,
+        caret,
+        hit: HitRegion { rect: Rect::at(0.0, 0.0, width, total), action, children },
+    }
+}
+
+/// Wrap a row onto visual lines at legal mathematical boundaries. Deterministic and
+/// caret-neutral: cluster widths and break flags ignore the zero-width caret.
+fn wrap_row(parts: &[Notation], size: f64, budget: f64) -> Piece {
+    let (mut pieces, parens, caret_index) = measure_row_parts(parts, size);
+    if pieces.is_empty() {
+        return hstack(pieces, size, row_fallback(parts));
+    }
+    let leaves: Vec<&Notation> =
+        parts.iter().filter(|part| !matches!(part, Notation::Caret)).collect();
+    let infos: Vec<PartInfo> = leaves.iter().map(|leaf| part_info(*leaf)).collect();
+    let clusters = cluster_parts(&infos);
+
+    let mut widths: Vec<f64> = clusters
+        .iter()
+        .map(|&(start, end)| pieces[start..end].iter().map(|piece| piece.width).sum())
+        .collect();
+    for (cluster_index, &(start, end)) in clusters.iter().enumerate() {
+        if widths[cluster_index] > budget + WRAP_EPS {
+            resolve_overlong(&mut pieces, &leaves, &infos, start, end, size, budget);
+            widths[cluster_index] = pieces[start..end].iter().map(|piece| piece.width).sum();
+        }
+    }
+
+    let breakable: Vec<bool> = clusters
+        .iter()
+        .enumerate()
+        .map(|(index, &(start, _))| {
+            if index == 0 { false } else { can_break(&infos, clusters[index - 1].1 - 1, start) }
+        })
+        .collect();
+    let cluster_lines = pack_clusters(&widths, &breakable, budget);
+    let piece_lines: Vec<(usize, usize)> = cluster_lines
+        .iter()
+        .map(|&(start, end)| (clusters[start].0, clusters[end - 1].1))
+        .collect();
+    let multiline = piece_lines.len() > 1;
+
+    // Assign a direct caret to its line (forward affiliation at a shared boundary).
+    let caret_line = caret_index.map(|caret| {
+        for (line_index, &(_, end)) in piece_lines.iter().enumerate() {
+            if caret <= end {
+                if caret == end
+                    && line_index + 1 < piece_lines.len()
+                    && piece_lines[line_index + 1].0 == end
+                {
+                    continue;
+                }
+                return line_index;
+            }
+        }
+        piece_lines.len() - 1
+    });
+
+    let mut line_pieces = Vec::new();
+    for (line_index, &(start, end)) in piece_lines.iter().enumerate() {
+        let mut line: Vec<Piece> = pieces[start..end].to_vec();
+        stretch_parens_segment(&mut line, &parens[start..end], size, multiline);
+        let mut piece = hstack(line, size, row_fallback(parts));
+        if caret_line == Some(line_index)
+            && let Some(caret) = caret_index
+        {
+            let pen: f64 = pieces[start..caret].iter().map(|piece| piece.width).sum();
+            let width = CARET_WIDTH * size;
+            piece.caret = Some(Rect::at(pen - width / 2.0, 0.0, width, piece.height()));
+        }
+        line_pieces.push(piece);
+    }
+    vstack_lines(line_pieces, size, row_fallback(parts))
+}
+
+fn call_within(
+    function: Function,
+    slots: &[Notation],
+    span: Span,
+    size: f64,
+    budget: f64,
+) -> Piece {
+    let name_width = (function.glyph().chars().count() as f64 * ADVANCE + CALL_GAP) * size;
+    let fixed = name_width + 2.0 * ADVANCE * size;
+    let arg_budget = budget - fixed;
+    if arg_budget < ADVANCE * size {
+        return fit(call_piece(function, slots, span, size), budget);
+    }
+    let hole = span.start + function.name().len() + 1;
+    let arg = slot_piece_within(slot_at(slots, 0), size, Span::new(hole, hole), arg_budget);
+    compose_call(function, arg, span, size)
+}
+
+fn power_within(slots: &[Notation], span: Span, size: f64, budget: f64) -> Piece {
+    let sup_size = script_size(size);
+    let kern = SUP_KERN * size;
+    let base_nat = slot_piece(slot_at(slots, 0), size, Span::new(span.start, span.start));
+    let sup_nat = slot_piece(slot_at(slots, 1), sup_size, Span::new(span.end, span.end));
+    let avail = budget - kern;
+    let min_base = ADVANCE * size;
+    let min_exp = ADVANCE * sup_size;
+    if avail < min_base + min_exp {
+        return fit(power_piece(slots, span, size), budget);
+    }
+    let (base, sup) = if base_nat.width + min_exp <= avail {
+        let sup_budget = avail - base_nat.width;
+        let sup = slot_piece_within(
+            slot_at(slots, 1),
+            sup_size,
+            Span::new(span.end, span.end),
+            sup_budget,
+        );
+        (base_nat, sup)
+    } else if sup_nat.width + min_base <= avail {
+        let base_budget = avail - sup_nat.width;
+        let base = slot_piece_within(
+            slot_at(slots, 0),
+            size,
+            Span::new(span.start, span.start),
+            base_budget,
+        );
+        (base, sup_nat)
+    } else {
+        let total = base_nat.width + sup_nat.width;
+        let sup_budget = avail * (sup_nat.width / total);
+        let base_budget = avail - sup_budget;
+        let base = slot_piece_within(
+            slot_at(slots, 0),
+            size,
+            Span::new(span.start, span.start),
+            base_budget,
+        );
+        let sup = slot_piece_within(
+            slot_at(slots, 1),
+            sup_size,
+            Span::new(span.end, span.end),
+            sup_budget,
+        );
+        (base, sup)
+    };
+    attach_script(base, sup, size, sup_size, HitAction::AfterSymbol(span))
+}
+
+fn bigop_within(sum: bool, slots: &[Notation], span: Span, size: f64, budget: f64) -> Piece {
+    let action = HitAction::AfterSymbol(span);
+    let limit = limit_size(size);
+    let points = ordered_slot_points(slots, span, if sum { 4 } else { 5 });
+    let point = |i: usize| points.get(i).copied().unwrap_or(span);
+    let index = slot_piece(slot_at(slots, 0), limit, point(0));
+    let lower_nat = slot_piece(slot_at(slots, 1), limit, point(1));
+    let upper_nat = slot_piece(slot_at(slots, 2), limit, point(2));
+    let gap = BIGOP_BODY_GAP * size;
+    let min_body = ADVANCE * size;
+    let symbol_width = ADVANCE * BIGOP_SCALE * size;
+    let equals_width = (ADVANCE + 2.0 * EQ_SPACING) * limit;
+    let lower_row_width = index.width + equals_width + lower_nat.width;
+    let col_nat = upper_nat.width.max(symbol_width).max(lower_row_width);
+    if col_nat + gap + min_body <= budget {
+        let (symbol, lower_row, _) =
+            bigop_column(sum, index, lower_nat, upper_nat.width, size, action);
+        let body = slot_piece_within(slot_at(slots, 3), size, point(3), budget - col_nat - gap);
+        assemble_bigop(symbol, lower_row, upper_nat, body, col_nat, size, action)
+    } else {
+        let col_budget = ((budget - gap) * 0.4).max(2.0 * ADVANCE * limit);
+        let upper = slot_piece_within(slot_at(slots, 2), limit, point(2), col_budget);
+        let lower_budget = (col_budget - index.width - equals_width).max(ADVANCE * limit);
+        let lower = slot_piece_within(slot_at(slots, 1), limit, point(1), lower_budget);
+        let (symbol, lower_row, col) = bigop_column(sum, index, lower, upper.width, size, action);
+        let body_budget = (budget - gap - col).max(min_body);
+        let body = slot_piece_within(slot_at(slots, 3), size, point(3), body_budget);
+        let piece = assemble_bigop(symbol, lower_row, upper, body, col, size, action);
+        fit(piece, budget)
+    }
+}
+
+fn derivative_within(
+    partial: bool,
+    slots: &[Notation],
+    span: Span,
+    size: f64,
+    budget: f64,
+) -> Piece {
+    let action = HitAction::AfterSymbol(span);
+    let fraction = derivative_fraction(partial, slots, span, size, action);
+    let fixed = fraction.width + 2.0 * ADVANCE * size;
+    let operand_budget = budget - fixed;
+    if operand_budget < ADVANCE * size {
+        return fit(derivative_piece(partial, slots, span, size), budget);
+    }
+    let has_order = slots.len() >= 3;
+    let operand = slot_piece_within(
+        slot_at(slots, if has_order { 2 } else { 1 }),
+        size,
+        span,
+        operand_budget,
+    );
+    compose_derivative(fraction, operand, size, action)
+}
+
+fn differential_within(slots: &[Notation], span: Span, size: f64, budget: f64) -> Piece {
+    let action = HitAction::AfterSymbol(span);
+    let var_budget = budget - ADVANCE * size;
+    if var_budget < ADVANCE * size {
+        return fit(differential_piece(slots, span, size), budget);
+    }
+    let variable = slot_piece_within(slot_at(slots, 0), size, span, var_budget);
+    compose_differential(variable, size, action)
 }

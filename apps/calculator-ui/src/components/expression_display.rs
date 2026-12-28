@@ -6,12 +6,18 @@
 //! coordinate on every platform and font, and the whole canvas scales with CSS `font-size`
 //! (the existing 22px editor / 18px history / small-screen rules keep working unchanged).
 //!
+//! When `max_width_em` is provided (the editable line), the layout is measured against that
+//! available width and wraps onto additional visual lines instead of overflowing horizontally;
+//! the canvas width never exceeds the container. Passive history renders pass no width and keep
+//! the natural single-canvas layout.
+//!
 //! Taps are identity-based, like the original working editor: every *painted* symbol that
 //! carries a source span is its own tap target (`pointer-events: all` + its own `onclick`),
 //! so tapping a glyph selects exactly that glyph's span — no coordinate measurement or
 //! conversion, and no dependence on a separate overlay aligning with the painted text.
 //! `AfterSymbol` goes through the application layer's `cursor_after_symbol` (the documented
-//! tap-after-target rule, including structure edges).
+//! tap-after-target rule, including structure edges). This works identically on every wrapped
+//! line because each line's glyphs and hit regions come from the same layout.
 //!
 //! Underneath the glyphs, the shared hit-region tree is rendered as transparent fallback
 //! rects (parents first, children last, full-canvas fallback first) for areas with no painted
@@ -23,9 +29,11 @@
 //! empty line area outside the canvas. Passive history renders emit no handlers and no tap
 //! rects, so taps bubble to the recall button. The caret keeps `pointer-events: none`.
 //!
-//! The caret is a rect from `layout.caret`; an effect keeps it scrolled into view with the
-//! same `scroll_to_with_options` pattern the history uses (Nearest = no movement when already
-//! visible). Caret movement never changes any layout measurement.
+//! The caret is a rect from `layout.caret`; an effect keeps it scrolled into view *vertically*
+//! with `Nearest` (no movement when already visible). Horizontal `Nearest` can never move the
+//! editor: the bounded canvas fits the container, so the caret is always horizontally visible
+//! and there is no horizontal overflow to scroll. Caret movement never changes any layout
+//! measurement or line break.
 //!
 //! The empty-editor placeholder is rendered through the same engine (`placeholder_layout`) so
 //! its height and top gap are identical to a real expression's.
@@ -76,21 +84,33 @@ fn tap_targets(layout: &MathLayout) -> Vec<(Rect, HitAction)> {
 
 /// Top-level display entry. `editable` enables tap-to-place-caret and caret scrolling.
 /// `placeholder` renders the dim empty-editor "0" through the same layout metrics.
+/// `max_width_em` constrains the layout to the available width (in root em) and enables
+/// structural line wrapping; without it the natural single-canvas layout is used.
 #[component]
-pub fn ExpressionDisplay(node: Notation, editable: bool, placeholder: Option<bool>) -> Element {
+pub fn ExpressionDisplay(
+    node: Notation,
+    editable: bool,
+    placeholder: Option<bool>,
+    max_width_em: Option<f64>,
+) -> Element {
     let mut session = use_context::<SessionState>();
     let is_placeholder = placeholder.unwrap_or(false);
     let layout = if is_placeholder {
         math_layout::placeholder_layout()
+    } else if let Some(width) = max_width_em {
+        math_layout::layout_notation_within(&node, width)
     } else {
         math_layout::layout_notation(&node)
     };
     let mut caret_node = use_signal(|| None::<Rc<MountedData>>);
 
-    // Keep the caret visible while navigating tall/wide structures. Subscribes to the buffer
+    // Keep the caret visible while navigating tall structures. Subscribes to the buffer
     // (via session.caret()) and to the caret's mount; `Nearest` scrolls only when needed.
+    // Only the bounded (editable) line scrolls, and only vertically: the canvas fits the
+    // container width, so horizontal `Nearest` is always a no-op — there is no horizontal
+    // overflow and the caret never auto-scrolls sideways.
     use_effect(move || {
-        if !editable {
+        if !editable || max_width_em.is_none() {
             return;
         }
         let _ = session.caret();
