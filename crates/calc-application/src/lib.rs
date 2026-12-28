@@ -1783,12 +1783,18 @@ fn call_arg_regions(expr: &Expr) -> Vec<Span> {
     out
 }
 
-/// The innermost region whose end is at `cursor` (operator insertion protection).
+/// The innermost region containing `cursor` (operator insertion protection). A caret anywhere
+/// inside a fraction component, power operand or structured slot — at its start, in its middle
+/// or at its end — selects that region, so an inserted operator stays in the active subtree
+/// instead of being re-associated into the parent expression by precedence. Regions containing
+/// the caret are nested; the smallest (tie: rightmost start) is the active one. When a region
+/// ends at the caret this picks exactly the region the previous end-match rule picked, so all
+/// previously protected insertions are unchanged.
 fn innermost_region(expr: &Expr, cursor: usize) -> Option<Span> {
     regions(expr)
         .into_iter()
-        .filter(|s| s.end == cursor && s.start < cursor)
-        .max_by_key(|s| s.start)
+        .filter(|s| s.start <= cursor && cursor <= s.end)
+        .min_by_key(|s| (s.end - s.start, std::cmp::Reverse(s.start)))
 }
 
 /// The smallest region containing `node` (its parent slot), used for edge-aware insertion.
@@ -1809,9 +1815,11 @@ fn wrap(text: &str, a: usize, b: usize) -> String {
 /// Insert `payload` at the caret, protecting structure. Returns the new text, the new caret
 /// offset, and the length of the inserted payload (excluding any wrapping parens).
 ///
-/// * Interior caret: an operator at the end of an open region wraps that region so the operator
-///   stays inside it (`2^3` + `+` → `2^(3+)`). A call argument is already bounded by the call's
-///   parentheses, so it is not wrapped again (`sin(5)` + `+` → `sin(5+)`).
+/// * Interior caret: an operator anywhere inside an open region (start, middle or end) wraps that
+///   region so the operator stays inside it (`1234/4567` + `+` after `2` → `(12+34)/4567`,
+///   `2^3` + `+` → `2^(3+)`). A region already wrapped in parentheses is edited in place, and a
+///   call argument is already bounded by the call's parentheses, so neither is wrapped again
+///   (`sin(5)` + `+` → `sin(5+)`).
 /// * Outside edge: the insert stays outside the node — auto-multiplying an operand, wrapping the
 ///   node for `^`, or wrapping the parent slot when the node is last in it.
 fn splice(text: &str, caret: &Cursor, payload: &str, is_template: bool) -> (String, usize, usize) {
@@ -1830,9 +1838,20 @@ fn splice(text: &str, caret: &Cursor, payload: &str, is_template: bool) -> (Stri
         }
         if payload.contains(['+', '-', '*', '/', '^'])
             && let Some(region) = innermost_region(&tree, offset)
-            && region.start < region.end
             && !call_arg_regions(&tree).contains(&region)
         {
+            let region_text = &text[region.start..region.end];
+            if region_text.starts_with('(')
+                && region_text.ends_with(')')
+                && outer_parens_match(region_text)
+            {
+                // The component is already grouped: insert inside the existing parentheses so
+                // no redundant grouping is added and the caret does not shift.
+                let at = offset.clamp(region.start + 1, region.end - 1);
+                let mut next = text.to_string();
+                next.insert_str(at, &payload);
+                return (next, at + payload.len(), payload.len());
+            }
             let next = wrap(text, region.start, region.end);
             let at = offset + 1;
             let mut next = next;
