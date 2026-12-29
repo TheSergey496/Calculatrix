@@ -115,7 +115,11 @@ pub const fn mode_for_swipe(direction: SwipeDirection) -> KeyboardMode {
 #[must_use]
 pub fn resolve_swipe(current: KeyboardMode, direction: SwipeDirection) -> Option<KeyboardMode> {
     let destination = mode_for_swipe(direction);
-    if destination == current { None } else { Some(destination) }
+    if destination == current {
+        None
+    } else {
+        Some(destination)
+    }
 }
 
 /// Which axis a displacement belongs to, once it is large enough to tell.
@@ -126,7 +130,11 @@ pub fn lock_axis(dx: f64, dy: f64) -> Option<SwipeAxis> {
     if horizontal.max(vertical) < AXIS_LOCK_PX {
         return None;
     }
-    Some(if horizontal >= vertical { SwipeAxis::Horizontal } else { SwipeAxis::Vertical })
+    Some(if horizontal >= vertical {
+        SwipeAxis::Horizontal
+    } else {
+        SwipeAxis::Vertical
+    })
 }
 
 #[must_use]
@@ -161,7 +169,10 @@ pub struct SwipeConfig {
 
 impl Default for SwipeConfig {
     fn default() -> Self {
-        Self { min_distance: 48.0, axis_ratio: 1.5 }
+        Self {
+            min_distance: 48.0,
+            axis_ratio: 1.5,
+        }
     }
 }
 
@@ -175,10 +186,18 @@ pub fn detect_swipe(dx: f64, dy: f64, config: SwipeConfig) -> Option<SwipeDirect
         return None;
     }
     if horizontal >= vertical * config.axis_ratio {
-        return Some(if dx > 0.0 { SwipeDirection::Right } else { SwipeDirection::Left });
+        return Some(if dx > 0.0 {
+            SwipeDirection::Right
+        } else {
+            SwipeDirection::Left
+        });
     }
     if vertical >= horizontal * config.axis_ratio {
-        return Some(if dy > 0.0 { SwipeDirection::Down } else { SwipeDirection::Up });
+        return Some(if dy > 0.0 {
+            SwipeDirection::Down
+        } else {
+            SwipeDirection::Up
+        });
     }
     None
 }
@@ -202,7 +221,11 @@ const fn axis_of(direction: SwipeDirection) -> SwipeAxis {
 /// The panel extent along a locked axis, used only to normalise finger pixels into progress.
 #[must_use]
 pub fn axis_extent(axis: SwipeAxis, width: f64, height: f64) -> f64 {
-    if axis == SwipeAxis::Horizontal { width } else { height }
+    if axis == SwipeAxis::Horizontal {
+        width
+    } else {
+        height
+    }
 }
 
 /// Normalised drag progress in `[0, 1]` along the live direction: `0` at the origin, `1` at a
@@ -282,7 +305,11 @@ pub fn drag_commit(
         SwipeDirection::Right | SwipeDirection::Down => along,
         SwipeDirection::Left | SwipeDirection::Up => -along,
     };
-    if signed >= config.min_distance { resolve_swipe(current, direction) } else { None }
+    if signed >= config.min_distance {
+        resolve_swipe(current, direction)
+    } else {
+        None
+    }
 }
 
 /// The settle target in pixels (test/geometry helper; rendering uses progress percentages).
@@ -357,69 +384,218 @@ mod tests {
 
     #[test]
     fn drag_follows_the_finger_continuously() {
-        let (x, y) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 12.0, 0.0, KeyboardMode::Basic, W, H);
+        let (x, y) = drag_translation(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Right,
+            12.0,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert!((x - 12.0).abs() < 1e-9 && y.abs() < 1e-9);
-        let (x, y) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 200.0, 0.0, KeyboardMode::Basic, W, H);
+        let (x, y) = drag_translation(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Right,
+            200.0,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert!((x - 200.0).abs() < 1e-9 && y.abs() < 1e-9);
-        let (x, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -55.0, KeyboardMode::Basic, W, H);
+        let (x, y) = drag_translation(
+            SwipeAxis::Vertical,
+            SwipeDirection::Up,
+            0.0,
+            -55.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert!(x.abs() < 1e-9 && (y + 55.0).abs() < 1e-9);
     }
 
     #[test]
     fn drag_is_clamped_to_one_panel() {
-        let (x, _) = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 9999.0, 0.0, KeyboardMode::Basic, W, H);
+        let (x, _) = drag_translation(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Right,
+            9999.0,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert!((x - W).abs() < 1e-9);
         // Down targets Basic, so drag from a non-Basic mode (Down from Basic is the active mode
         // and is intentionally zero — see `drag_toward_the_active_mode_is_zero`).
-        let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 9999.0, KeyboardMode::Calculus, W, H);
+        let (_, y) = drag_translation(
+            SwipeAxis::Vertical,
+            SwipeDirection::Down,
+            0.0,
+            9999.0,
+            KeyboardMode::Calculus,
+            W,
+            H,
+        );
         assert!((y - H).abs() < 1e-9);
     }
 
     #[test]
     fn reversing_the_drag_reverses_the_translation() {
-        let forward = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 80.0, 0.0, KeyboardMode::Basic, W, H);
-        let back = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Right, 20.0, 0.0, KeyboardMode::Basic, W, H);
+        let forward = drag_translation(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Right,
+            80.0,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
+        let back = drag_translation(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Right,
+            20.0,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert!(back.0 < forward.0);
-        let reversed = drag_translation(SwipeAxis::Horizontal, SwipeDirection::Left, -30.0, 0.0, KeyboardMode::Basic, W, H);
+        let reversed = drag_translation(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Left,
+            -30.0,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert!((reversed.0 + 30.0).abs() < 1e-9);
     }
 
     #[test]
     fn drag_toward_the_active_mode_is_zero() {
-        let (x, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 60.0, KeyboardMode::Basic, W, H);
+        let (x, y) = drag_translation(
+            SwipeAxis::Vertical,
+            SwipeDirection::Down,
+            0.0,
+            60.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
         assert_eq!((x, y), (0.0, 0.0));
     }
 
     #[test]
     fn release_far_enough_commits_to_the_absolute_destination() {
         let config = SwipeConfig::default();
-        assert_eq!(drag_commit(SwipeDirection::Right, 60.0, 5.0, KeyboardMode::Basic, config), Some(KeyboardMode::Equations));
-        assert_eq!(drag_commit(SwipeDirection::Left, -60.0, 5.0, KeyboardMode::Basic, config), Some(KeyboardMode::Calculus));
-        assert_eq!(drag_commit(SwipeDirection::Up, 5.0, -60.0, KeyboardMode::Basic, config), Some(KeyboardMode::Matrices));
-        assert_eq!(drag_commit(SwipeDirection::Down, 0.0, 60.0, KeyboardMode::Calculus, config), Some(KeyboardMode::Basic));
+        assert_eq!(
+            drag_commit(
+                SwipeDirection::Right,
+                60.0,
+                5.0,
+                KeyboardMode::Basic,
+                config
+            ),
+            Some(KeyboardMode::Equations)
+        );
+        assert_eq!(
+            drag_commit(
+                SwipeDirection::Left,
+                -60.0,
+                5.0,
+                KeyboardMode::Basic,
+                config
+            ),
+            Some(KeyboardMode::Calculus)
+        );
+        assert_eq!(
+            drag_commit(SwipeDirection::Up, 5.0, -60.0, KeyboardMode::Basic, config),
+            Some(KeyboardMode::Matrices)
+        );
+        assert_eq!(
+            drag_commit(
+                SwipeDirection::Down,
+                0.0,
+                60.0,
+                KeyboardMode::Calculus,
+                config
+            ),
+            Some(KeyboardMode::Basic)
+        );
     }
 
     #[test]
     fn release_before_threshold_cancels() {
         let config = SwipeConfig::default();
-        assert_eq!(drag_commit(SwipeDirection::Right, 30.0, 0.0, KeyboardMode::Basic, config), None);
-        assert_eq!(drag_commit(SwipeDirection::Right, -10.0, 0.0, KeyboardMode::Basic, config), None);
-        assert_eq!(drag_commit(SwipeDirection::Right, 2.0, 0.0, KeyboardMode::Basic, config), None);
+        assert_eq!(
+            drag_commit(
+                SwipeDirection::Right,
+                30.0,
+                0.0,
+                KeyboardMode::Basic,
+                config
+            ),
+            None
+        );
+        assert_eq!(
+            drag_commit(
+                SwipeDirection::Right,
+                -10.0,
+                0.0,
+                KeyboardMode::Basic,
+                config
+            ),
+            None
+        );
+        assert_eq!(
+            drag_commit(SwipeDirection::Right, 2.0, 0.0, KeyboardMode::Basic, config),
+            None
+        );
     }
 
     #[test]
     fn commit_never_selects_the_active_mode() {
         let config = SwipeConfig::default();
-        assert_eq!(drag_commit(SwipeDirection::Down, 0.0, 200.0, KeyboardMode::Basic, config), None);
+        assert_eq!(
+            drag_commit(
+                SwipeDirection::Down,
+                0.0,
+                200.0,
+                KeyboardMode::Basic,
+                config
+            ),
+            None
+        );
     }
 
     #[test]
     fn settle_targets_full_extent_on_commit_and_origin_on_cancel() {
-        assert_eq!(settle_translation(SwipeDirection::Right, W, H, true), (W, 0.0));
-        assert_eq!(settle_translation(SwipeDirection::Left, W, H, true), (-W, 0.0));
-        assert_eq!(settle_translation(SwipeDirection::Down, W, H, true), (0.0, H));
-        assert_eq!(settle_translation(SwipeDirection::Up, W, H, true), (0.0, -H));
-        for d in [SwipeDirection::Up, SwipeDirection::Down, SwipeDirection::Left, SwipeDirection::Right] {
+        assert_eq!(
+            settle_translation(SwipeDirection::Right, W, H, true),
+            (W, 0.0)
+        );
+        assert_eq!(
+            settle_translation(SwipeDirection::Left, W, H, true),
+            (-W, 0.0)
+        );
+        assert_eq!(
+            settle_translation(SwipeDirection::Down, W, H, true),
+            (0.0, H)
+        );
+        assert_eq!(
+            settle_translation(SwipeDirection::Up, W, H, true),
+            (0.0, -H)
+        );
+        for d in [
+            SwipeDirection::Up,
+            SwipeDirection::Down,
+            SwipeDirection::Left,
+            SwipeDirection::Right,
+        ] {
             assert_eq!(settle_translation(d, W, H, false), (0.0, 0.0));
         }
     }
@@ -448,10 +624,22 @@ mod tests {
 
     #[test]
     fn locked_axis_reports_the_live_destination() {
-        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0).unwrap()), KeyboardMode::Equations);
-        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0).unwrap()), KeyboardMode::Calculus);
-        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0).unwrap()), KeyboardMode::Basic);
-        assert_eq!(mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0).unwrap()), KeyboardMode::Matrices);
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Horizontal, 30.0, 0.0).unwrap()),
+            KeyboardMode::Equations
+        );
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Horizontal, -30.0, 0.0).unwrap()),
+            KeyboardMode::Calculus
+        );
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, 30.0).unwrap()),
+            KeyboardMode::Basic
+        );
+        assert_eq!(
+            mode_for_swipe(direction_of(SwipeAxis::Vertical, 0.0, -30.0).unwrap()),
+            KeyboardMode::Matrices
+        );
     }
 
     // ---- Full-travel continuity and the drag→settle handoff ------------------
@@ -467,22 +655,70 @@ mod tests {
     fn vertical_drag_follows_through_the_full_transition() {
         for fraction in [0.1, 0.3, 0.5, 0.8, 1.0] {
             let dy = fraction * H;
-            let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, dy, KeyboardMode::Calculus, W, H);
+            let (_, y) = drag_translation(
+                SwipeAxis::Vertical,
+                SwipeDirection::Down,
+                0.0,
+                dy,
+                KeyboardMode::Calculus,
+                W,
+                H,
+            );
             assert!((y - dy).abs() < 1e-9, "down at {fraction}: {y} != {dy}");
-            let progress = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, dy, KeyboardMode::Calculus, W, H);
+            let progress = drag_progress(
+                SwipeAxis::Vertical,
+                SwipeDirection::Down,
+                0.0,
+                dy,
+                KeyboardMode::Calculus,
+                W,
+                H,
+            );
             assert!((progress - fraction).abs() < 1e-9);
 
-            let (_, y) = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -dy, KeyboardMode::Basic, W, H);
+            let (_, y) = drag_translation(
+                SwipeAxis::Vertical,
+                SwipeDirection::Up,
+                0.0,
+                -dy,
+                KeyboardMode::Basic,
+                W,
+                H,
+            );
             assert!((y + dy).abs() < 1e-9, "up at {fraction}: {y} != -{dy}");
-            let progress = drag_progress(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -dy, KeyboardMode::Basic, W, H);
+            let progress = drag_progress(
+                SwipeAxis::Vertical,
+                SwipeDirection::Up,
+                0.0,
+                -dy,
+                KeyboardMode::Basic,
+                W,
+                H,
+            );
             assert!((progress - fraction).abs() < 1e-9);
         }
     }
 
     #[test]
     fn horizontal_and_vertical_progress_share_geometry() {
-        let hx = drag_progress(SwipeAxis::Horizontal, SwipeDirection::Right, 0.8 * W, 0.0, KeyboardMode::Basic, W, H);
-        let vy = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 0.8 * H, KeyboardMode::Calculus, W, H);
+        let hx = drag_progress(
+            SwipeAxis::Horizontal,
+            SwipeDirection::Right,
+            0.8 * W,
+            0.0,
+            KeyboardMode::Basic,
+            W,
+            H,
+        );
+        let vy = drag_progress(
+            SwipeAxis::Vertical,
+            SwipeDirection::Down,
+            0.0,
+            0.8 * H,
+            KeyboardMode::Calculus,
+            W,
+            H,
+        );
         assert!((hx - 0.8).abs() < 1e-9);
         assert!((vy - 0.8).abs() < 1e-9);
         assert!((hx - vy).abs() < 1e-9);
@@ -496,7 +732,12 @@ mod tests {
         assert_eq!(track_percent(SwipeDirection::Left, 1.0), (-100.0, 0.0));
         assert_eq!(track_percent(SwipeDirection::Down, 1.0), (0.0, 100.0));
         assert_eq!(track_percent(SwipeDirection::Up, 1.0), (0.0, -100.0));
-        for d in [SwipeDirection::Up, SwipeDirection::Down, SwipeDirection::Left, SwipeDirection::Right] {
+        for d in [
+            SwipeDirection::Up,
+            SwipeDirection::Down,
+            SwipeDirection::Left,
+            SwipeDirection::Right,
+        ] {
             assert_eq!(track_percent(d, 0.0), (0.0, 0.0));
             assert_eq!(track_percent(d, settle_progress(false)), (0.0, 0.0));
             let (x, y) = track_percent(d, settle_progress(true));
@@ -509,7 +750,15 @@ mod tests {
     #[test]
     fn rendered_percent_is_independent_of_measured_size() {
         for (w, h) in [(360.0, 280.0), (412.0, 915.0), (1024.0, 600.0)] {
-            let p = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 0.62 * h, KeyboardMode::Calculus, w, h);
+            let p = drag_progress(
+                SwipeAxis::Vertical,
+                SwipeDirection::Down,
+                0.0,
+                0.62 * h,
+                KeyboardMode::Calculus,
+                w,
+                h,
+            );
             assert!((p - 0.62).abs() < 1e-9);
             let (x, y) = track_percent(SwipeDirection::Down, p);
             assert!(x.abs() < 1e-9 && (y - 62.0).abs() < 1e-9);
@@ -520,7 +769,15 @@ mod tests {
     /// distance only, never a reset to a fixed frame.
     #[test]
     fn settle_handoff_targets_remaining_distance_from_current_position() {
-        let from = drag_progress(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 0.8 * H, KeyboardMode::Calculus, W, H);
+        let from = drag_progress(
+            SwipeAxis::Vertical,
+            SwipeDirection::Down,
+            0.0,
+            0.8 * H,
+            KeyboardMode::Calculus,
+            W,
+            H,
+        );
         let commit_target = settle_progress(true);
         assert!(commit_target > from);
         assert!((commit_target - from - 0.2).abs() < 1e-9);
@@ -531,10 +788,34 @@ mod tests {
 
     #[test]
     fn vertical_reversal_is_continuous() {
-        let forward = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 120.0, KeyboardMode::Calculus, W, H);
-        let back = drag_translation(SwipeAxis::Vertical, SwipeDirection::Down, 0.0, 40.0, KeyboardMode::Calculus, W, H);
+        let forward = drag_translation(
+            SwipeAxis::Vertical,
+            SwipeDirection::Down,
+            0.0,
+            120.0,
+            KeyboardMode::Calculus,
+            W,
+            H,
+        );
+        let back = drag_translation(
+            SwipeAxis::Vertical,
+            SwipeDirection::Down,
+            0.0,
+            40.0,
+            KeyboardMode::Calculus,
+            W,
+            H,
+        );
         assert!(back.1 < forward.1);
-        let reversed = drag_translation(SwipeAxis::Vertical, SwipeDirection::Up, 0.0, -60.0, KeyboardMode::Calculus, W, H);
+        let reversed = drag_translation(
+            SwipeAxis::Vertical,
+            SwipeDirection::Up,
+            0.0,
+            -60.0,
+            KeyboardMode::Calculus,
+            W,
+            H,
+        );
         assert!((reversed.1 + 60.0).abs() < 1e-9);
     }
 }

@@ -4,7 +4,8 @@
 use crate::platform::HAS_PHYSICAL_KEYBOARD;
 use crate::settings::AppSettings;
 use calc_application::{
-    Cursor, HistoryEntry, IndexContext, InputBuffer, Notation, Precision, Span, editable_notation_at,
+    Cursor, HistoryEntry, IndexContext, InputBuffer, Notation, Precision, Span,
+    editable_notation_at,
 };
 use dioxus::prelude::*;
 use std::rc::Rc;

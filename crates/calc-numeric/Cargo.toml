@@ -8,9 +8,6 @@ publish.workspace      = true
 
 [dependencies]
 calc-domain = { workspace = true }
-calc-units  = { workspace = true }
-num-complex = { workspace = true }
-thiserror   = { workspace = true }
 
 [dev-dependencies]
 calc-parser = { workspace = true }

@@ -1,6 +1,7 @@
-//! Phase Two integration: the unified expression model across keyboard modes. These exercise
-//! the public application API end to end (insert templates, edit arguments atomically, navigate,
-//! evaluate what is supported, and confirm explicit unsupported states). Not executed here.
+//! Integration tests for the unified expression model across keyboard modes, exercised through
+//! the public application API exactly as the UI uses it: insert templates, edit arguments
+//! atomically, navigate the canonical cursor positions, evaluate what is supported, and confirm
+//! explicit unsupported states for deferred calculus. Run by `cargo test -p calc-integration-tests`.
 
 use calc_application::{
     Cursor, InputBuffer, Notation, Outcome, Precision, Span, StructKind, bound_index_at,
@@ -93,14 +94,26 @@ fn tap_on_name_enters_argument() {
 
 #[test]
 fn summation_and_product_evaluate_when_finite() {
-    assert_eq!(evaluate("sum(k,1,10,k)", Precision::default()), Outcome::Value("55".to_string()));
-    assert_eq!(evaluate("prod(k,1,5,k)", Precision::default()), Outcome::Value("120".to_string()));
+    assert_eq!(
+        evaluate("sum(k,1,10,k)", Precision::default()),
+        Outcome::Value("55".to_string())
+    );
+    assert_eq!(
+        evaluate("prod(k,1,5,k)", Precision::default()),
+        Outcome::Value("120".to_string())
+    );
 }
 
 #[test]
 fn powers_and_constants_evaluate() {
-    assert_eq!(evaluate("2^10", Precision::default()), Outcome::Value("1024".to_string()));
-    assert_eq!(evaluate("sin(0)", Precision::default()), Outcome::Value("0".to_string()));
+    assert_eq!(
+        evaluate("2^10", Precision::default()),
+        Outcome::Value("1024".to_string())
+    );
+    assert_eq!(
+        evaluate("sin(0)", Precision::default()),
+        Outcome::Value("0".to_string())
+    );
 }
 
 #[test]
@@ -108,20 +121,48 @@ fn deferred_operations_are_explicitly_unsupported_not_broken() {
     for input in ["diff(x,x^2)", "pdiff(y,f)", "d(x)", "i", "sum(k,1,inf,k)"] {
         let outcome = evaluate(input, Precision::default());
         assert!(outcome.is_error(), "{input} should not silently evaluate");
-        assert!(outcome.text().contains("not supported"), "{input}: {}", outcome.text());
+        assert!(
+            outcome.text().contains("not supported"),
+            "{input}: {}",
+            outcome.text()
+        );
     }
-    assert_eq!(evaluate("1+1", Precision::default()), Outcome::Value("2".to_string()));
+    assert_eq!(
+        evaluate("1+1", Precision::default()),
+        Outcome::Value("2".to_string())
+    );
 }
 
 #[test]
 fn calculus_notation_is_structural() {
-    assert!(matches!(notation("sin(5)"), Notation::Structured { kind: StructKind::Call(_), .. }));
-    assert!(matches!(notation("sum(k,1,n,k)"), Notation::Structured { kind: StructKind::Sum, .. }));
+    assert!(matches!(
+        notation("sin(5)"),
+        Notation::Structured {
+            kind: StructKind::Call(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        notation("sum(k,1,n,k)"),
+        Notation::Structured {
+            kind: StructKind::Sum,
+            ..
+        }
+    ));
     assert!(matches!(
         notation("diff(x,x^2)"),
-        Notation::Structured { kind: StructKind::Derivative { .. }, .. }
+        Notation::Structured {
+            kind: StructKind::Derivative { .. },
+            ..
+        }
     ));
-    assert!(matches!(notation("d(x)"), Notation::Structured { kind: StructKind::Differential, .. }));
+    assert!(matches!(
+        notation("d(x)"),
+        Notation::Structured {
+            kind: StructKind::Differential,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -139,7 +180,10 @@ fn dy_dx_reuses_the_fraction_renderer() {
 #[test]
 fn scientific_notation_is_valid_input_and_round_trips() {
     for input in ["0.879e-31", "0.879E-31", "1e10", "1.5e-3", "2.0E+8"] {
-        assert!(!evaluate(input, Precision::default()).is_error(), "{input} should be accepted");
+        assert!(
+            !evaluate(input, Precision::default()).is_error(),
+            "{input} should be accepted"
+        );
     }
     assert_eq!(
         evaluate("0.879E-31", Precision::default()),
@@ -175,7 +219,12 @@ fn exponents_hold_full_editable_sub_expressions() {
     frac.insert("/");
     frac.insert("8");
     assert_eq!(frac.text(), "2^(5/8)");
-    let Notation::Structured { kind: StructKind::Power, slots, .. } = notation(frac.text()) else {
+    let Notation::Structured {
+        kind: StructKind::Power,
+        slots,
+        ..
+    } = notation(frac.text())
+    else {
         panic!("expected a power");
     };
     assert!(matches!(slots[1], Notation::Fraction { .. }));
@@ -194,7 +243,13 @@ fn exponents_hold_full_editable_sub_expressions() {
     edit.set_cursor(6);
     edit.backspace();
     assert_eq!(edit.text(), "2^(3+)");
-    assert!(matches!(notation(edit.text()), Notation::Structured { kind: StructKind::Power, .. }));
+    assert!(matches!(
+        notation(edit.text()),
+        Notation::Structured {
+            kind: StructKind::Power,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -202,13 +257,19 @@ fn power_keys_do_not_auto_multiply() {
     let mut number = buffer("2");
     number.insert_template("^2");
     assert_eq!(number.text(), "2^2");
-    assert_eq!(evaluate(number.text(), Precision::default()), Outcome::Value("4".to_string()));
+    assert_eq!(
+        evaluate(number.text(), Precision::default()),
+        Outcome::Value("4".to_string())
+    );
 
     let mut fraction = buffer("1/2");
     fraction.set_cursor(3);
     fraction.insert_template("^2");
     assert_eq!(fraction.text(), "1/(2^2)");
-    assert_eq!(evaluate(fraction.text(), Precision::default()), Outcome::Value("0.25".to_string()));
+    assert_eq!(
+        evaluate(fraction.text(), Precision::default()),
+        Outcome::Value("0.25".to_string())
+    );
 }
 
 #[test]
@@ -220,7 +281,10 @@ fn summation_index_is_bound_and_insertable_into_the_body() {
     assert_eq!(bound_index_at(sum.text(), sum.cursor()), Some('k'));
     sum.insert_template("k");
     assert_eq!(sum.text(), "sum(k,1,5,k)");
-    assert_eq!(evaluate(sum.text(), Precision::default()), Outcome::Value("15".to_string()));
+    assert_eq!(
+        evaluate(sum.text(), Precision::default()),
+        Outcome::Value("15".to_string())
+    );
     assert_eq!(
         evaluate("prod(k,1,5,k+1)", Precision::default()),
         Outcome::Value("720".to_string())
@@ -231,7 +295,10 @@ fn summation_index_is_bound_and_insertable_into_the_body() {
 fn nested_big_ops_resolve_the_innermost_index() {
     let text = "sum(k,1,3,sum(j,1,2,k+j))";
     assert_eq!(bound_index_at(text, 21), Some('j'));
-    assert_eq!(evaluate(text, Precision::default()), Outcome::Value("21".to_string()));
+    assert_eq!(
+        evaluate(text, Precision::default()),
+        Outcome::Value("21".to_string())
+    );
 }
 
 #[test]
@@ -240,7 +307,10 @@ fn renaming_the_index_updates_its_bound_references() {
     let text = "sum(k,1,5,k)";
     let renamed = rename_bound_index(text, 10, 'j').unwrap();
     assert_eq!(renamed, "sum(j,1,5,j)");
-    assert_eq!(evaluate(&renamed, Precision::default()), Outcome::Value("15".to_string()));
+    assert_eq!(
+        evaluate(&renamed, Precision::default()),
+        Outcome::Value("15".to_string())
+    );
 }
 
 // ---- Nested cursor navigation regressions (issues 2 & 3) -------------------
@@ -281,7 +351,13 @@ fn fractions_inside_powers_traverse_without_cycles() {
 
 #[test]
 fn powers_inside_fractions_and_functions_traverse() {
-    for text in ["(2^3)/4", "1/(2^3)", "sin(2^3)", "2^(sin(1/2))", "sin(1/2)^3"] {
+    for text in [
+        "(2^3)/4",
+        "1/(2^3)",
+        "sin(2^3)",
+        "2^(sin(1/2))",
+        "sin(1/2)^3",
+    ] {
         assert_traversable(text);
     }
 }
@@ -323,9 +399,15 @@ fn tapping_symbols_inside_structures_places_caret_after_them() {
     // Function argument.
     assert_eq!(cursor_after_symbol("sin(2+3)", Span::new(4, 5)).offset, 5);
     // Summation body.
-    assert_eq!(cursor_after_symbol("sum(k,1,3,k^2)", Span::new(10, 11)).offset, 11);
+    assert_eq!(
+        cursor_after_symbol("sum(k,1,3,k^2)", Span::new(10, 11)).offset,
+        11
+    );
     // Product body.
-    assert_eq!(cursor_after_symbol("prod(k,1,3,k+1)", Span::new(10, 11)).offset, 11);
+    assert_eq!(
+        cursor_after_symbol("prod(k,1,3,k+1)", Span::new(10, 11)).offset,
+        11
+    );
     // Nested fraction inside an exponent (denominator '2' at 5..6).
     let caret = cursor_after_symbol("2^(1/2)", Span::new(5, 6));
     assert_eq!(caret.offset, 6);
@@ -337,9 +419,18 @@ fn tapping_symbols_inside_structures_places_caret_after_them() {
 #[test]
 fn nested_sums_use_distinct_indices_and_rename_safely() {
     let text = "sum(k,1,10,sum(n,1,k,k*n))";
-    assert_eq!(evaluate(text, Precision::default()), Outcome::Value("1705".to_string()));
-    assert_eq!(rename_bound_index(text, 24, 'm').unwrap(), "sum(k,1,10,sum(m,1,k,k*m))");
-    assert_eq!(rename_bound_index(text, 5, 'j').unwrap(), "sum(j,1,10,sum(n,1,j,j*n))");
+    assert_eq!(
+        evaluate(text, Precision::default()),
+        Outcome::Value("1705".to_string())
+    );
+    assert_eq!(
+        rename_bound_index(text, 24, 'm').unwrap(),
+        "sum(k,1,10,sum(m,1,k,k*m))"
+    );
+    assert_eq!(
+        rename_bound_index(text, 5, 'j').unwrap(),
+        "sum(j,1,10,sum(n,1,j,j*n))"
+    );
     // A rename that would capture the outer index is refused.
     assert!(rename_bound_index(text, 24, 'k').is_none());
 }
@@ -361,16 +452,28 @@ fn deleted_index_is_restorable() {
     b.set_cursor(4);
     assert!(b.set_index_letter('k'));
     assert_eq!(b.text(), "sum(k,1,5,k)");
-    assert_eq!(evaluate(b.text(), Precision::default()), Outcome::Value("15".to_string()));
+    assert_eq!(
+        evaluate(b.text(), Precision::default()),
+        Outcome::Value("15".to_string())
+    );
 }
 
 // ---- Trigonometric precision (issue 5) -------------------------------------
 
 #[test]
 fn sin_pi_is_zero_without_zeroing_tiny_values() {
-    assert_eq!(evaluate("sin(pi)", Precision::default()), Outcome::Value("0".to_string()));
-    assert_eq!(evaluate("cos(pi)", Precision::default()), Outcome::Value("-1".to_string()));
-    assert_eq!(evaluate("cos(0)", Precision::default()), Outcome::Value("1".to_string()));
+    assert_eq!(
+        evaluate("sin(pi)", Precision::default()),
+        Outcome::Value("0".to_string())
+    );
+    assert_eq!(
+        evaluate("cos(pi)", Precision::default()),
+        Outcome::Value("-1".to_string())
+    );
+    assert_eq!(
+        evaluate("cos(0)", Precision::default()),
+        Outcome::Value("1".to_string())
+    );
     // A genuinely tiny nonzero result is preserved.
     let tiny = evaluate("sin(1e-16)", Precision::default());
     let Outcome::Value(text) = &tiny else {
@@ -387,7 +490,11 @@ fn sin_pi_is_zero_without_zeroing_tiny_values() {
 fn assert_full_public_traversal(text: &str) {
     let positions = insertion_positions(text);
     let unique: std::collections::HashSet<_> = positions.iter().collect();
-    assert_eq!(unique.len(), positions.len(), "{text}: duplicate logical positions");
+    assert_eq!(
+        unique.len(),
+        positions.len(),
+        "{text}: duplicate logical positions"
+    );
     for w in positions.windows(2) {
         assert!(w[0].offset <= w[1].offset, "{text}: offsets not monotonic");
     }

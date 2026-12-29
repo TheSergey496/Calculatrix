@@ -227,7 +227,11 @@ fn index_keydown(
     match key {
         Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
             event.prevent_default();
-            let delta = if key == Key::ArrowUp || key == Key::ArrowLeft { -1 } else { 1 };
+            let delta = if key == Key::ArrowUp || key == Key::ArrowLeft {
+                -1
+            } else {
+                1
+            };
             if let Some(mut active) = (keyboard.overlay)() {
                 let current = active.selected.unwrap_or(0) as isize;
                 let next = (current + delta).rem_euclid(count as isize) as usize;

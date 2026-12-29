@@ -2,29 +2,15 @@
 //! rendering, caret placement and touch hit-testing all consume `MathLayout`, so verifying the
 //! bounded geometry verifies the contract all three rely on.
 //!
-//! Requirement coverage (task §8):
-//!  1  short_expressions_fit_one_line_unchanged
-//!  2  long_expressions_wrap_to_multiple_lines
-//!  3  wrapping_adapts_to_available_width
-//!  4  operators_sit_at_line_boundaries
-//!  5  parenthesized_expressions_wrap
-//!  6  long_fraction_wraps_numerator_above_one_bar
-//!  7  long_numerator_and_denominator_wrap_independently
-//!  8  nested_fractions_wrap_recursively
-//!  9  long_exponent_wraps_and_stays_attached / long_base_wraps_and_exponent_stays_attached
-//! 10  long_function_argument_wraps_inside_delimiters
-//! 11  long_summation_body_wraps_with_limits_attached / long_product_body_wraps
-//! 12  nested_big_operators_wrap_recursively / comma_and_juxtaposition_sequences_wrap
-//!     (matrix notation is not yet implemented on `wip`; the recursive engine covers the
-//!      multi-item structures that exist today and will cover matrices when they are added)
-//! 13  caret_visits_every_wrapped_line_in_order
-//! 14  touch_hit_testing_works_on_every_wrapped_line
-//! 15  insertion_and_deletion_at_wrapping_boundaries_rewrap_correctly
-//! 16  cursor_movement_never_changes_wrapped_layout
-//! 17  resizing_the_viewport_reflows
-//! 18  layout_width_never_exceeds_available_width
-//! plus: numbers_are_never_split_across_lines, vertical_navigation_moves_between_wrapped_lines,
-//!       wrapping_is_display_only_and_evaluation_is_unchanged.
+//! Coverage: short expressions fit one line unchanged; long expressions wrap to multiple lines
+//! and adapt to the available width; operators sit at line boundaries; parenthesized expressions
+//! wrap; a long fraction keeps one bar while numerator and denominator wrap independently;
+//! nested fractions wrap recursively; a long exponent wraps while staying attached to its base
+//! (and a long base wraps with its exponent attached); function arguments wrap inside their
+//! delimiters; summation/product bodies wrap with limits attached; nested big operators and
+//! comma/juxtaposition sequences wrap recursively; and the caret visits every wrapped line.
+//! Matrix notation is not yet implemented on `wip`; the recursive engine covers the multi-item
+//! structures that exist today and will cover matrices when they are added.
 
 use crate::math_layout::{
     ADVANCE, CAP_HEIGHT, Draw, Glyph, HitAction, HitRegion, LIMIT_SCALE, MathLayout, Rect,
@@ -91,9 +77,21 @@ fn ink(g: &Glyph) -> (f64, f64) {
 }
 
 fn assert_valid(layout: &MathLayout) {
-    assert!(layout.width.is_finite() && layout.width > 0.0, "width: {}", layout.width);
-    assert!(layout.ascent.is_finite() && layout.ascent > 0.0, "ascent: {}", layout.ascent);
-    assert!(layout.descent.is_finite() && layout.descent >= 0.0, "descent: {}", layout.descent);
+    assert!(
+        layout.width.is_finite() && layout.width > 0.0,
+        "width: {}",
+        layout.width
+    );
+    assert!(
+        layout.ascent.is_finite() && layout.ascent > 0.0,
+        "ascent: {}",
+        layout.ascent
+    );
+    assert!(
+        layout.descent.is_finite() && layout.descent >= 0.0,
+        "descent: {}",
+        layout.descent
+    );
     let height = layout.height();
     let slack = 0.02;
     for draw in &layout.draws {
@@ -101,14 +99,20 @@ fn assert_valid(layout: &MathLayout) {
             Draw::Glyph(g) => {
                 let (top, bottom) = ink(g);
                 let half = g.text.chars().count() as f64 * ADVANCE * g.size / 2.0;
-                assert!(top >= -slack && bottom <= height + slack, "{g:?} exceeds height");
+                assert!(
+                    top >= -slack && bottom <= height + slack,
+                    "{g:?} exceeds height"
+                );
                 assert!(
                     g.x_center - half >= -slack && g.x_center + half <= layout.width + slack,
                     "{g:?} exceeds width"
                 );
             }
             Draw::Bar(rect) | Draw::SlotOutline(rect) => {
-                assert!(rect.x >= -slack && rect.y >= -slack, "{rect:?} negative origin");
+                assert!(
+                    rect.x >= -slack && rect.y >= -slack,
+                    "{rect:?} negative origin"
+                );
                 assert!(
                     rect.x + rect.width <= layout.width + slack
                         && rect.y + rect.height <= height + slack,
@@ -120,7 +124,10 @@ fn assert_valid(layout: &MathLayout) {
     }
     if let Some(caret) = layout.caret {
         assert!(caret.width > 0.0 && caret.height > 0.0, "degenerate caret");
-        assert!(caret.x >= -slack && caret.y >= -slack, "caret negative origin");
+        assert!(
+            caret.x >= -slack && caret.y >= -slack,
+            "caret negative origin"
+        );
         assert!(
             caret.x + caret.width <= layout.width + slack
                 && caret.y + caret.height <= height + slack,
@@ -138,8 +145,18 @@ fn assert_rect_close(a: &Rect, b: &Rect) {
 
 fn assert_layout_eq(a: &MathLayout, b: &MathLayout) {
     assert!(close(a.width, b.width), "width {} != {}", a.width, b.width);
-    assert!(close(a.ascent, b.ascent), "ascent {} != {}", a.ascent, b.ascent);
-    assert!(close(a.descent, b.descent), "descent {} != {}", a.descent, b.descent);
+    assert!(
+        close(a.ascent, b.ascent),
+        "ascent {} != {}",
+        a.ascent,
+        b.ascent
+    );
+    assert!(
+        close(a.descent, b.descent),
+        "descent {} != {}",
+        a.descent,
+        b.descent
+    );
     assert_eq!(a.draws.len(), b.draws.len(), "display list length changed");
     for (left, right) in a.draws.iter().zip(&b.draws) {
         match (left, right) {
@@ -171,7 +188,10 @@ fn tap_target_list(layout: &MathLayout) -> Vec<(Rect, HitAction)> {
             collect(child, out);
         }
     }
-    let mut out = vec![(Rect::at(0.0, 0.0, layout.width, layout.height()), layout.hit.action)];
+    let mut out = vec![(
+        Rect::at(0.0, 0.0, layout.width, layout.height()),
+        layout.hit.action,
+    )];
     collect(&layout.hit, &mut out);
     out
 }
@@ -270,8 +290,14 @@ fn operators_sit_at_line_boundaries() {
         if prev.is_empty() || next.is_empty() {
             continue;
         }
-        let prev_last = prev.iter().max_by(|a, b| a.x_center.total_cmp(&b.x_center)).unwrap();
-        let next_first = next.iter().min_by(|a, b| a.x_center.total_cmp(&b.x_center)).unwrap();
+        let prev_last = prev
+            .iter()
+            .max_by(|a, b| a.x_center.total_cmp(&b.x_center))
+            .unwrap();
+        let next_first = next
+            .iter()
+            .min_by(|a, b| a.x_center.total_cmp(&b.x_center))
+            .unwrap();
         assert!(
             prev_last.class == Some(TokenClass::Operator)
                 || next_first.class == Some(TokenClass::Operator),
@@ -326,7 +352,10 @@ fn long_fraction_wraps_numerator_above_one_bar() {
         }
     }
     assert!(!above.is_empty() && !below.is_empty());
-    assert!(spread(&above) > 0.5, "numerator must wrap to multiple lines");
+    assert!(
+        spread(&above) > 0.5,
+        "numerator must wrap to multiple lines"
+    );
 }
 
 // 7 -------------------------------------------------------------------------
@@ -372,11 +401,16 @@ fn long_exponent_wraps_and_stays_attached() {
     assert_valid(&layout);
     assert!(layout.width <= 8.0 + 1e-9);
     let base = glyph(&layout, "2");
-    let exponent: Vec<&Glyph> =
-        glyphs(&layout).into_iter().filter(|g| g.size < 1.0 - 1e-6).collect();
+    let exponent: Vec<&Glyph> = glyphs(&layout)
+        .into_iter()
+        .filter(|g| g.size < 1.0 - 1e-6)
+        .collect();
     assert!(!exponent.is_empty());
     for g in &exponent {
-        assert!(g.x_center > base.x_center, "exponent stays right of the base");
+        assert!(
+            g.x_center > base.x_center,
+            "exponent stays right of the base"
+        );
         assert!(g.baseline < base.baseline, "exponent sits above the base");
     }
     let baselines: Vec<f64> = exponent.iter().map(|g| g.baseline).collect();
@@ -399,7 +433,10 @@ fn long_base_wraps_and_exponent_stays_attached() {
         .filter(|g| g.size >= 1.0 - 1e-6)
         .map(|g| g.baseline)
         .fold(f64::NEG_INFINITY, f64::max);
-    assert!(exponent.baseline < full_max, "exponent above the base block");
+    assert!(
+        exponent.baseline < full_max,
+        "exponent above the base block"
+    );
 }
 
 // 10 ------------------------------------------------------------------------
@@ -410,8 +447,14 @@ fn long_function_argument_wraps_inside_delimiters() {
     assert_valid(&layout);
     assert!(layout.width <= 8.0 + 1e-9);
     let name = glyph(&layout, "sin");
-    assert!(glyph(&layout, "(").stretch > 1.0, "multi-line argument stretches the open delim");
-    assert!(glyph(&layout, ")").stretch > 1.0, "multi-line argument stretches the close delim");
+    assert!(
+        glyph(&layout, "(").stretch > 1.0,
+        "multi-line argument stretches the open delim"
+    );
+    assert!(
+        glyph(&layout, ")").stretch > 1.0,
+        "multi-line argument stretches the close delim"
+    );
     let arg: Vec<f64> = glyphs(&layout)
         .into_iter()
         .filter(|g| g.text != "sin" && g.text != "(" && g.text != ")")
@@ -419,7 +462,10 @@ fn long_function_argument_wraps_inside_delimiters() {
         .collect();
     assert!(spread(&arg) > 0.5, "argument wraps to multiple lines");
     let first = arg.iter().copied().fold(f64::INFINITY, f64::min);
-    assert!(close(name.baseline, first), "name sits on the argument's first baseline");
+    assert!(
+        close(name.baseline, first),
+        "name sits on the argument's first baseline"
+    );
 }
 
 // 11 ------------------------------------------------------------------------
@@ -429,12 +475,23 @@ fn long_summation_body_wraps_with_limits_attached() {
     let layout = wrap(text, 9.0);
     assert_valid(&layout);
     assert!(layout.width <= 9.0 + 1e-9);
-    let symbol = glyphs(&layout).into_iter().find(|g| g.text == "\u{2211}").expect("sigma");
+    let symbol = glyphs(&layout)
+        .into_iter()
+        .find(|g| g.text == "\u{2211}")
+        .expect("sigma");
     let (sym_top, sym_bottom) = ink(symbol);
-    let limits: Vec<&Glyph> =
-        glyphs(&layout).into_iter().filter(|g| close(g.size, LIMIT_SCALE)).collect();
-    assert!(limits.iter().any(|g| ink(g).1 <= sym_top + 0.01), "upper limit above symbol");
-    assert!(limits.iter().any(|g| ink(g).0 >= sym_bottom - 0.01), "lower limit below symbol");
+    let limits: Vec<&Glyph> = glyphs(&layout)
+        .into_iter()
+        .filter(|g| close(g.size, LIMIT_SCALE))
+        .collect();
+    assert!(
+        limits.iter().any(|g| ink(g).1 <= sym_top + 0.01),
+        "upper limit above symbol"
+    );
+    assert!(
+        limits.iter().any(|g| ink(g).0 >= sym_bottom - 0.01),
+        "lower limit below symbol"
+    );
     let body: Vec<f64> = glyphs(&layout)
         .into_iter()
         .filter(|g| g.size >= 1.0 - 1e-6 && g.x_center > symbol.x_center)
@@ -460,7 +517,13 @@ fn nested_big_operators_wrap_recursively() {
     let layout = wrap(text, 9.0);
     assert_valid(&layout);
     assert!(layout.width <= 9.0 + 1e-9);
-    assert_eq!(glyphs(&layout).iter().filter(|g| g.text == "\u{2211}").count(), 2);
+    assert_eq!(
+        glyphs(&layout)
+            .iter()
+            .filter(|g| g.text == "\u{2211}")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -483,7 +546,10 @@ fn caret_visits_every_wrapped_line_in_order() {
         assert_valid(&layout);
         let caret = layout.caret.expect("caret at every position");
         let line = line_index(&layout, caret.y + caret.height / 2.0);
-        assert!(line >= last_line, "caret line index must not decrease in document order");
+        assert!(
+            line >= last_line,
+            "caret line index must not decrease in document order"
+        );
         last_line = line;
         seen.insert(line);
     }
@@ -519,9 +585,18 @@ fn touch_hit_testing_works_on_every_wrapped_line() {
                 continue;
             }
             let action = topmost(&targets, g.x_center, g.baseline - 0.2 * g.size);
-            assert_eq!(action, HitAction::AfterSymbol(span), "{text}: tap on {:?} misrouted", g.text);
+            assert_eq!(
+                action,
+                HitAction::AfterSymbol(span),
+                "{text}: tap on {:?} misrouted",
+                g.text
+            );
             let cursor = cursor_after_symbol(text, span);
-            assert_eq!(cursor.offset, span.end, "{text}: tap on {:?} not after symbol", g.text);
+            assert_eq!(
+                cursor.offset, span.end,
+                "{text}: tap on {:?} not after symbol",
+                g.text
+            );
         }
     }
 }
@@ -674,7 +749,10 @@ fn numbers_are_never_split_across_lines() {
     for group in &groups {
         let baseline = group[0].baseline;
         for g in group {
-            assert!(close(g.baseline, baseline), "a number was split across lines");
+            assert!(
+                close(g.baseline, baseline),
+                "a number was split across lines"
+            );
         }
     }
 }

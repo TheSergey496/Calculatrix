@@ -296,9 +296,7 @@ dependencies = [
  "calc-domain",
  "calc-numeric",
  "calc-parser",
- "calc-units",
  "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -323,9 +321,6 @@ version = "0.1.0"
 dependencies = [
  "calc-domain",
  "calc-parser",
- "calc-units",
- "num-complex",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -333,7 +328,6 @@ name = "calc-parser"
 version = "0.1.0"
 dependencies = [
  "calc-domain",
- "thiserror 2.0.21",
 ]
 
 [[package]]

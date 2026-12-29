@@ -8,7 +8,6 @@ publish.workspace      = true
 
 [dependencies]
 calc-domain = { workspace = true }
-thiserror   = { workspace = true }
 
 # P1 dev-deps: insta.  Optional alternative per D2: chumsky = "1".
 

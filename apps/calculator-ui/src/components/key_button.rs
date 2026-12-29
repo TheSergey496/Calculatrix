@@ -42,7 +42,11 @@ pub struct GroupSpec {
 impl GroupSpec {
     #[must_use]
     pub const fn new(label: &'static str, kind: KeyKind, options: &'static [GroupOption]) -> Self {
-        Self { label, kind, options }
+        Self {
+            label,
+            kind,
+            options,
+        }
     }
 }
 
@@ -72,17 +76,29 @@ pub struct KeySpec {
 impl KeySpec {
     #[must_use]
     pub const fn new(label: &'static str, kind: KeyKind, action: KeyAction) -> Self {
-        Self { label, kind, action }
+        Self {
+            label,
+            kind,
+            action,
+        }
     }
 
     #[must_use]
     pub const fn future(label: &'static str) -> Self {
-        Self { label, kind: KeyKind::Future, action: KeyAction::Future }
+        Self {
+            label,
+            kind: KeyKind::Future,
+            action: KeyAction::Future,
+        }
     }
 
     #[must_use]
     pub const fn grouped(spec: &'static GroupSpec) -> Self {
-        Self { label: spec.label, kind: spec.kind, action: KeyAction::Grouped(spec) }
+        Self {
+            label: spec.label,
+            kind: spec.kind,
+            action: KeyAction::Grouped(spec),
+        }
     }
 }
 
@@ -293,7 +309,11 @@ fn grouped_keydown(
     match key {
         Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
             event.prevent_default();
-            let delta = if key == Key::ArrowUp || key == Key::ArrowLeft { -1 } else { 1 };
+            let delta = if key == Key::ArrowUp || key == Key::ArrowLeft {
+                -1
+            } else {
+                1
+            };
             if let Some(mut active) = (keyboard.overlay)() {
                 let current = active.selected.unwrap_or(0) as isize;
                 let next = (current + delta).rem_euclid(count as isize) as usize;

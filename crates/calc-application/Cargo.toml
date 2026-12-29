@@ -9,9 +9,7 @@ publish.workspace      = true
 [dependencies]
 calc-domain  = { workspace = true }
 calc-parser  = { workspace = true }
-calc-units   = { workspace = true }
 calc-numeric = { workspace = true }
-thiserror    = { workspace = true }
 serde        = { workspace = true, optional = true }
 
 [features]

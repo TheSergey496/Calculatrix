@@ -9,17 +9,18 @@
 //! symbol, inside its own structural region.
 
 use crate::math_layout::{
-    ADVANCE, AXIS, CAP_HEIGHT, LIMIT_SCALE, ROOT_PAD, SCRIPT_MIN, TEXT_ASCENT, TEXT_DESCENT,
-    Draw, Glyph, HitAction, HitRegion, MathLayout, Rect, layout_notation,
+    ADVANCE, AXIS, CAP_HEIGHT, Draw, Glyph, HitAction, HitRegion, LIMIT_SCALE, MathLayout,
+    ROOT_PAD, Rect, SCRIPT_MIN, TEXT_ASCENT, TEXT_DESCENT, layout_notation,
 };
 use calc_application::{
     Cursor, EdgeSide, Span, TokenClass, cursor_after_symbol, editable_notation_at,
     insertion_positions, notation,
 };
 
-/// Every structure named in the overhaul request, plus the surrounding-operator cases from
-/// the earlier cursor-fix corpus. All are hole-free so the passive and editable notations
-/// must produce identical geometry.
+/// Regression corpus for the layout engine: every structured node kind (fraction, power, call,
+/// summation/product, derivative, differential) plus the surrounding-operator cases that protect
+/// fraction-end boundary ownership. All entries are hole-free, so the passive and editable
+/// notations must produce identical geometry.
 const CORPUS: &[&str] = &[
     "12 + 34 * 56",
     "2^3",
@@ -114,9 +115,21 @@ fn ink(g: &Glyph) -> (f64, f64) {
 }
 
 fn assert_valid(layout: &MathLayout) {
-    assert!(layout.width.is_finite() && layout.width > 0.0, "width: {}", layout.width);
-    assert!(layout.ascent.is_finite() && layout.ascent > 0.0, "ascent: {}", layout.ascent);
-    assert!(layout.descent.is_finite() && layout.descent >= 0.0, "descent: {}", layout.descent);
+    assert!(
+        layout.width.is_finite() && layout.width > 0.0,
+        "width: {}",
+        layout.width
+    );
+    assert!(
+        layout.ascent.is_finite() && layout.ascent > 0.0,
+        "ascent: {}",
+        layout.ascent
+    );
+    assert!(
+        layout.descent.is_finite() && layout.descent >= 0.0,
+        "descent: {}",
+        layout.descent
+    );
     let height = layout.height();
     let slack = 0.02;
     for draw in &layout.draws {
@@ -124,14 +137,20 @@ fn assert_valid(layout: &MathLayout) {
             Draw::Glyph(g) => {
                 let (top, bottom) = ink(g);
                 let half = g.text.chars().count() as f64 * ADVANCE * g.size / 2.0;
-                assert!(top >= -slack && bottom <= height + slack, "{g:?} exceeds height");
+                assert!(
+                    top >= -slack && bottom <= height + slack,
+                    "{g:?} exceeds height"
+                );
                 assert!(
                     g.x_center - half >= -slack && g.x_center + half <= layout.width + slack,
                     "{g:?} exceeds width"
                 );
             }
             Draw::Bar(rect) | Draw::SlotOutline(rect) => {
-                assert!(rect.x >= -slack && rect.y >= -slack, "{rect:?} negative origin");
+                assert!(
+                    rect.x >= -slack && rect.y >= -slack,
+                    "{rect:?} negative origin"
+                );
                 assert!(
                     rect.x + rect.width <= layout.width + slack
                         && rect.y + rect.height <= height + slack,
@@ -143,7 +162,10 @@ fn assert_valid(layout: &MathLayout) {
     }
     if let Some(caret) = layout.caret {
         assert!(caret.width > 0.0 && caret.height > 0.0, "degenerate caret");
-        assert!(caret.x >= -slack && caret.y >= -slack, "caret negative origin");
+        assert!(
+            caret.x >= -slack && caret.y >= -slack,
+            "caret negative origin"
+        );
         assert!(
             caret.x + caret.width <= layout.width + slack
                 && caret.y + caret.height <= height + slack,
@@ -161,8 +183,18 @@ fn assert_rect_close(a: &crate::math_layout::Rect, b: &crate::math_layout::Rect)
 
 fn assert_layout_eq(a: &MathLayout, b: &MathLayout) {
     assert!(close(a.width, b.width), "width {} != {}", a.width, b.width);
-    assert!(close(a.ascent, b.ascent), "ascent {} != {}", a.ascent, b.ascent);
-    assert!(close(a.descent, b.descent), "descent {} != {}", a.descent, b.descent);
+    assert!(
+        close(a.ascent, b.ascent),
+        "ascent {} != {}",
+        a.ascent,
+        b.ascent
+    );
+    assert!(
+        close(a.descent, b.descent),
+        "descent {} != {}",
+        a.descent,
+        b.descent
+    );
     assert_eq!(a.draws.len(), b.draws.len(), "display list length changed");
     for (left, right) in a.draws.iter().zip(&b.draws) {
         match (left, right) {
@@ -222,14 +254,26 @@ fn exponent_rises_above_its_base() {
     let layout = layout_of("2^3");
     let base = glyph(&layout, "2");
     let exponent = glyph(&layout, "3");
-    assert!(exponent.baseline < base.baseline, "exponent must sit above the base baseline");
+    assert!(
+        exponent.baseline < base.baseline,
+        "exponent must sit above the base baseline"
+    );
     assert!(exponent.size < base.size, "exponent must be script-sized");
     // The exponent's bottom (descent line) meets the base's top (ascent line): fully above.
     let exponent_bottom = exponent.baseline + TEXT_DESCENT * exponent.size;
     let base_top = base.baseline - TEXT_ASCENT * base.size;
-    assert!(close(exponent_bottom, base_top), "exponent bottom must meet base top");
-    assert!(layout.ascent > ROOT_PAD + TEXT_ASCENT + 0.2, "power must grow the ascent");
-    assert!(close(layout.descent, ROOT_PAD + TEXT_DESCENT), "power must not deepen the row");
+    assert!(
+        close(exponent_bottom, base_top),
+        "exponent bottom must meet base top"
+    );
+    assert!(
+        layout.ascent > ROOT_PAD + TEXT_ASCENT + 0.2,
+        "power must grow the ascent"
+    );
+    assert!(
+        close(layout.descent, ROOT_PAD + TEXT_DESCENT),
+        "power must not deepen the row"
+    );
 }
 
 #[test]
@@ -247,13 +291,20 @@ fn exponent_with_operators_shares_its_own_baseline() {
 fn nested_powers_stay_aligned_and_script_sizes_have_a_floor() {
     let layout = layout_of("2^((1/2)^(3/4))");
     assert_valid(&layout);
-    assert_eq!(bars(&layout).len(), 2, "both nested fractions must keep their bars");
+    assert_eq!(
+        bars(&layout).len(),
+        2,
+        "both nested fractions must keep their bars"
+    );
     assert!(
         glyph(&layout, "3").baseline < glyph(&layout, "1").baseline,
         "the inner exponent must sit above the inner base"
     );
     for g in glyphs(&layout) {
-        assert!(g.size >= SCRIPT_MIN - 1e-9, "script shrank below the floor: {g:?}");
+        assert!(
+            g.size >= SCRIPT_MIN - 1e-9,
+            "script shrank below the floor: {g:?}"
+        );
     }
 }
 
@@ -264,8 +315,14 @@ fn fraction_parts_centre_around_the_bar() {
     let num = glyph(&layout, "1");
     let den = glyph(&layout, "2");
     assert!(ink(num).1 < bar.y, "numerator must clear the bar");
-    assert!(ink(den).0 > bar.y + bar.height, "denominator must clear the bar");
-    assert!(close(num.x_center, den.x_center), "parts must be centred on each other");
+    assert!(
+        ink(den).0 > bar.y + bar.height,
+        "denominator must clear the bar"
+    );
+    assert!(
+        close(num.x_center, den.x_center),
+        "parts must be centred on each other"
+    );
     assert!(bar.width >= ADVANCE, "bar must span at least the content");
     assert!(close(bar.height, crate::math_layout::BAR_THICKNESS));
 }
@@ -307,10 +364,16 @@ fn function_parens_fit_their_arguments_real_height() {
     let tall = layout_of("sin((1+2)/(3+4))");
     let open = glyph(&tall, "(");
     let close_glyph = glyph(&tall, ")");
-    assert!(open.stretch > 1.5, "tall argument must stretch the delimiters");
+    assert!(
+        open.stretch > 1.5,
+        "tall argument must stretch the delimiters"
+    );
     assert!(close(open.stretch, close_glyph.stretch));
     let (top, bottom) = ink(open);
-    assert!(bottom - top > 2.0, "delimiters must cover the fraction's height");
+    assert!(
+        bottom - top > 2.0,
+        "delimiters must cover the fraction's height"
+    );
     let plain = layout_of("sin(x)");
     assert!(close(glyph(&plain, "(").stretch, 1.0));
 }
@@ -339,9 +402,15 @@ fn bigop_limits_never_overlap_the_symbol() {
                 continue;
             }
             if g.baseline < sym_top {
-                assert!(ink(g).1 <= sym_top - 0.05, "{text}: upper limit touches symbol: {g:?}");
+                assert!(
+                    ink(g).1 <= sym_top - 0.05,
+                    "{text}: upper limit touches symbol: {g:?}"
+                );
             } else if g.baseline > sym_bottom {
-                assert!(ink(g).0 >= sym_bottom + 0.05, "{text}: lower limit touches symbol: {g:?}");
+                assert!(
+                    ink(g).0 >= sym_bottom + 0.05,
+                    "{text}: lower limit touches symbol: {g:?}"
+                );
             }
         }
     }
@@ -352,7 +421,10 @@ fn bigop_long_bounds_widen_without_clipping() {
     let short = layout_of("sum(k,1,10,k)");
     let long = layout_of("sum(k,1,1000000,k)");
     assert_valid(&long);
-    assert!(long.width > short.width, "long bounds must widen the scripts column");
+    assert!(
+        long.width > short.width,
+        "long bounds must widen the scripts column"
+    );
 }
 
 #[test]
@@ -376,7 +448,10 @@ fn nested_bigops_do_not_lose_height_and_grow_in_width() {
         nested.height() + 1e-9 >= single.height(),
         "nesting must not lose height"
     );
-    assert!(nested.width > single.width, "the nested body must widen the expression");
+    assert!(
+        nested.width > single.width,
+        "the nested body must widen the expression"
+    );
 }
 
 #[test]
@@ -385,9 +460,16 @@ fn empty_structures_keep_meaningful_geometry() {
         let layout = layout_at(text, &Cursor::at(hole));
         assert_valid(&layout);
         let outlines = outlines(&layout);
-        let outline = outlines.first().unwrap_or_else(|| panic!("{text}: no slot box"));
-        assert!(outline.width >= 0.5 && outline.height >= 0.8, "{text}: degenerate slot");
-        let caret = layout.caret.unwrap_or_else(|| panic!("{text}: no caret in empty slot"));
+        let outline = outlines
+            .first()
+            .unwrap_or_else(|| panic!("{text}: no slot box"));
+        assert!(
+            outline.width >= 0.5 && outline.height >= 0.8,
+            "{text}: degenerate slot"
+        );
+        let caret = layout
+            .caret
+            .unwrap_or_else(|| panic!("{text}: no caret in empty slot"));
         assert!(caret.height >= 0.8, "{text}: caret too small for its slot");
     }
 }
@@ -406,13 +488,21 @@ fn child_and_parent_carets_use_their_own_baselines() {
         .iter()
         .find(|p| {
             p.offset == 3
-                && p.edge.as_ref().is_some_and(|e| e.side == EdgeSide::After && e.span == Span::new(0, 3))
+                && p.edge
+                    .as_ref()
+                    .is_some_and(|e| e.side == EdgeSide::After && e.span == Span::new(0, 3))
         })
         .expect("fraction after-edge");
     let inside = layout_at(text, den_end).caret.expect("denominator caret");
     let outside = layout_at(text, after).caret.expect("parent caret");
-    assert!(inside.y > outside.y, "denominator caret must sit lower than the parent caret");
-    assert!(inside.height < outside.height, "denominator caret must be sized to its own row");
+    assert!(
+        inside.y > outside.y,
+        "denominator caret must sit lower than the parent caret"
+    );
+    assert!(
+        inside.height < outside.height,
+        "denominator caret must be sized to its own row"
+    );
 
     // Exponent end vs after the whole power.
     let text = "2^5";
@@ -425,7 +515,9 @@ fn child_and_parent_carets_use_their_own_baselines() {
         .iter()
         .find(|p| {
             p.offset == 3
-                && p.edge.as_ref().is_some_and(|e| e.side == EdgeSide::After && e.span == Span::new(0, 3))
+                && p.edge
+                    .as_ref()
+                    .is_some_and(|e| e.side == EdgeSide::After && e.span == Span::new(0, 3))
         })
         .expect("power after-edge");
     let inside = layout_at(text, exp_end).caret.expect("exponent caret");
@@ -463,7 +555,12 @@ fn hit_testing_consumes_the_rendered_geometry() {
         for g in glyphs(&layout) {
             let Some(span) = g.span else { continue };
             let action = layout.hit_test(g.x_center, g.baseline - 0.2 * g.size);
-            assert_eq!(action, HitAction::AfterSymbol(span), "{text}: tap on {:?} misrouted", g.text);
+            assert_eq!(
+                action,
+                HitAction::AfterSymbol(span),
+                "{text}: tap on {:?} misrouted",
+                g.text
+            );
         }
     }
 }
@@ -472,7 +569,10 @@ fn hit_testing_consumes_the_rendered_geometry() {
 fn tapping_an_empty_slot_targets_its_insertion_offset() {
     let layout = layout_at("sin()", &Cursor::at(4));
     let outline = outlines(&layout)[0];
-    let action = layout.hit_test(outline.x + outline.width / 2.0, outline.y + outline.height / 2.0);
+    let action = layout.hit_test(
+        outline.x + outline.width / 2.0,
+        outline.y + outline.height / 2.0,
+    );
     assert_eq!(action, HitAction::Offset(4));
 }
 
@@ -488,7 +588,10 @@ fn hit_testing_is_total_over_the_canvas() {
         }
     }
     let far_right = layout.hit_test(layout.width - 0.01, layout.height() / 2.0);
-    assert!(matches!(far_right, HitAction::AfterSymbol(_) | HitAction::Offset(_)));
+    assert!(matches!(
+        far_right,
+        HitAction::AfterSymbol(_) | HitAction::Offset(_)
+    ));
 }
 
 #[test]
@@ -496,7 +599,10 @@ fn tall_structures_report_their_full_height() {
     let plain = layout_of("1+2");
     for text in ["2^((1+2)/(3+4))", "sum(k,1,10,(k+1)/(k+2))", "(1/2)/(3/4)"] {
         let layout = layout_of(text);
-        assert!(layout.height() > plain.height(), "{text} must be taller than plain text");
+        assert!(
+            layout.height() > plain.height(),
+            "{text} must be taller than plain text"
+        );
         assert_valid(&layout);
     }
 }
@@ -533,7 +639,10 @@ fn tap_target_list(layout: &MathLayout) -> Vec<(Rect, HitAction)> {
             collect(child, out);
         }
     }
-    let mut out = vec![(Rect::at(0.0, 0.0, layout.width, layout.height()), layout.hit.action)];
+    let mut out = vec![(
+        Rect::at(0.0, 0.0, layout.width, layout.height()),
+        layout.hit.action,
+    )];
     collect(&layout.hit, &mut out);
     out
 }
@@ -576,7 +685,11 @@ fn tap_glyph(text: &str, glyph_text: &str, nth: usize) -> Cursor {
         .unwrap_or_else(|| panic!("{text}: drawn glyph {glyph_text:?} #{nth} not found"));
     resolve_tap(
         text,
-        rendered_tap(&layout, target.x_center, target.baseline - 0.2 * target.size),
+        rendered_tap(
+            &layout,
+            target.x_center,
+            target.baseline - 0.2 * target.size,
+        ),
     )
 }
 

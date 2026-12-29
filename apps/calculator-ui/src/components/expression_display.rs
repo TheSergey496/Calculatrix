@@ -77,7 +77,10 @@ fn collect_tap_targets(region: &HitRegion, out: &mut Vec<(Rect, HitAction)>) {
 /// Fallback tap regions in paint order, preceded by a full-canvas fallback carrying the root
 /// action (so padding-margin taps resolve like `hit_test`'s fallback).
 fn tap_targets(layout: &MathLayout) -> Vec<(Rect, HitAction)> {
-    let mut out = vec![(Rect::at(0.0, 0.0, layout.width, layout.height()), layout.hit.action)];
+    let mut out = vec![(
+        Rect::at(0.0, 0.0, layout.width, layout.height()),
+        layout.hit.action,
+    )];
     collect_tap_targets(&layout.hit, &mut out);
     out
 }
@@ -132,7 +135,11 @@ pub fn ExpressionDisplay(
     let view_box = format!("0 0 {width} {height}");
     let style = format!("width: {width}em; height: {height}em;");
     // Fallback layer exists only for the editable line; passive history renders stay inert.
-    let targets = if editable { tap_targets(&layout) } else { Vec::new() };
+    let targets = if editable {
+        tap_targets(&layout)
+    } else {
+        Vec::new()
+    };
 
     let key = "caret";
     rsx! {
@@ -191,7 +198,11 @@ fn DrawNode(draw: Draw, dim: bool, editable: bool) -> Element {
     let mut session = use_context::<SessionState>();
     match draw {
         Draw::Glyph(glyph) => {
-            let class = if dim { "math-placeholder" } else { class_name(glyph.class) };
+            let class = if dim {
+                "math-placeholder"
+            } else {
+                class_name(glyph.class)
+            };
             let transform = format!(
                 "translate({} {}) scale(1 {})",
                 fmt(glyph.x_center),
@@ -200,7 +211,11 @@ fn DrawNode(draw: Draw, dim: bool, editable: bool) -> Element {
             );
             let span = glyph.span;
             let tappable = editable && span.is_some();
-            let style = if tappable { "pointer-events: all; cursor: text;" } else { "" };
+            let style = if tappable {
+                "pointer-events: all; cursor: text;"
+            } else {
+                ""
+            };
             rsx! {
                 text {
                     class: "{class}",

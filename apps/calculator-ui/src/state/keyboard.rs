@@ -44,7 +44,11 @@ const SETTLE_MIN_ELAPSED_MS: u64 = SETTLE_MS - 60;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gesture {
     Idle,
-    Pending { pointer_id: i32, start_x: f64, start_y: f64 },
+    Pending {
+        pointer_id: i32,
+        start_x: f64,
+        start_y: f64,
+    },
     Dragging {
         pointer_id: i32,
         start_x: f64,
@@ -54,7 +58,9 @@ pub enum Gesture {
         dx: f64,
         dy: f64,
     },
-    Consumed { pointer_id: i32 },
+    Consumed {
+        pointer_id: i32,
+    },
 }
 
 /// A grouped key awaiting the long-press timer.
@@ -124,8 +130,18 @@ impl KeyboardState {
             hold: use_signal(|| None),
             root_node: use_signal(|| None),
             panel_node: use_signal(|| None),
-            viewport: use_signal(|| Bounds { x: 0.0, y: 0.0, w: 360.0, h: 720.0 }),
-            panel: use_signal(|| Bounds { x: 0.0, y: 0.0, w: 360.0, h: 280.0 }),
+            viewport: use_signal(|| Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 360.0,
+                h: 720.0,
+            }),
+            panel: use_signal(|| Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 360.0,
+                h: 280.0,
+            }),
             generation: use_signal(|| 0u64),
         }
     }
@@ -148,7 +164,9 @@ impl KeyboardState {
     /// precede final layout (grid rows, `dvh`, safe-area insets), and a stale extent is what made
     /// vertical drags stop short of a full panel while horizontal ones looked nearly right.
     pub fn remeasure_panel(&mut self) {
-        let Some(node) = (self.panel_node)() else { return };
+        let Some(node) = (self.panel_node)() else {
+            return;
+        };
         let mut keyboard = *self;
         spawn(async move {
             if let Ok(rect) = node.get_client_rect().await {
@@ -171,9 +189,13 @@ impl KeyboardState {
     fn live_progress(&self) -> f64 {
         let (w, h) = self.panel_size();
         match (self.gesture)() {
-            Gesture::Dragging { axis, direction, dx, dy, .. } => {
-                drag_progress(axis, direction, dx, dy, (self.mode)(), w, h)
-            }
+            Gesture::Dragging {
+                axis,
+                direction,
+                dx,
+                dy,
+                ..
+            } => drag_progress(axis, direction, dx, dy, (self.mode)(), w, h),
             _ => 0.0,
         }
     }
@@ -185,7 +207,12 @@ impl KeyboardState {
             return;
         }
         self.finalize_settle();
-        if let Gesture::Pending { pointer_id: pid, .. } | Gesture::Dragging { pointer_id: pid, .. } = (self.gesture)()
+        if let Gesture::Pending {
+            pointer_id: pid, ..
+        }
+        | Gesture::Dragging {
+            pointer_id: pid, ..
+        } = (self.gesture)()
             && pid != pointer_id
         {
             return;
@@ -196,13 +223,21 @@ impl KeyboardState {
             self.hold.set(None);
         }
         self.suppress_click.set(false);
-        self.gesture.set(Gesture::Pending { pointer_id, start_x: x, start_y: y });
+        self.gesture.set(Gesture::Pending {
+            pointer_id,
+            start_x: x,
+            start_y: y,
+        });
         self.remeasure_panel();
     }
 
     pub fn pointer_move(&mut self, pointer_id: i32, x: f64, y: f64) {
         match (self.gesture)() {
-            Gesture::Pending { pointer_id: pid, start_x, start_y } if pid == pointer_id => {
+            Gesture::Pending {
+                pointer_id: pid,
+                start_x,
+                start_y,
+            } if pid == pointer_id => {
                 let dx = x - start_x;
                 let dy = y - start_y;
                 if let Some(hold) = (self.hold)()
@@ -215,20 +250,37 @@ impl KeyboardState {
                     && let Some(direction) = direction_of(axis, dx, dy)
                 {
                     self.gesture.set(Gesture::Dragging {
-                        pointer_id, start_x, start_y, axis, direction, dx, dy,
+                        pointer_id,
+                        start_x,
+                        start_y,
+                        axis,
+                        direction,
+                        dx,
+                        dy,
                     });
                 }
             }
-            Gesture::Dragging { pointer_id: pid, start_x, start_y, axis, direction, .. }
-            if pid == pointer_id =>
-                {
-                    let dx = x - start_x;
-                    let dy = y - start_y;
-                    let live = direction_of(axis, dx, dy).unwrap_or(direction);
-                    self.gesture.set(Gesture::Dragging {
-                        pointer_id, start_x, start_y, axis, direction: live, dx, dy,
-                    });
-                }
+            Gesture::Dragging {
+                pointer_id: pid,
+                start_x,
+                start_y,
+                axis,
+                direction,
+                ..
+            } if pid == pointer_id => {
+                let dx = x - start_x;
+                let dy = y - start_y;
+                let live = direction_of(axis, dx, dy).unwrap_or(direction);
+                self.gesture.set(Gesture::Dragging {
+                    pointer_id,
+                    start_x,
+                    start_y,
+                    axis,
+                    direction: live,
+                    dx,
+                    dy,
+                });
+            }
             _ => {}
         }
     }
@@ -238,7 +290,11 @@ impl KeyboardState {
         let config = SwipeConfig::default();
         let current = (self.mode)();
         match (self.gesture)() {
-            Gesture::Pending { pointer_id: pid, start_x, start_y } if pid == pointer_id => {
+            Gesture::Pending {
+                pointer_id: pid,
+                start_x,
+                start_y,
+            } if pid == pointer_id => {
                 let dx = x - start_x;
                 let dy = y - start_y;
                 // A fast flick may produce no intermediate move events: recognise on release.
@@ -252,23 +308,29 @@ impl KeyboardState {
                 }
                 self.gesture.set(Gesture::Idle);
             }
-            Gesture::Dragging { pointer_id: pid, start_x, start_y, axis, direction, dx, dy }
-            if pid == pointer_id =>
-                {
-                    let dx = if x.is_finite() { x - start_x } else { dx };
-                    let dy = if y.is_finite() { y - start_y } else { dy };
-                    let (w, h) = self.panel_size();
-                    let from = drag_progress(axis, direction, dx, dy, current, w, h);
-                    if let Some(destination) = drag_commit(direction, dx, dy, current, config) {
-                        self.begin_settle(direction, destination, true, from);
-                    } else if from > 0.0 {
-                        if let Some(adjacent) = resolve_swipe(current, direction) {
-                            self.begin_settle(direction, adjacent, false, from);
-                        }
+            Gesture::Dragging {
+                pointer_id: pid,
+                start_x,
+                start_y,
+                axis,
+                direction,
+                dx,
+                dy,
+            } if pid == pointer_id => {
+                let dx = if x.is_finite() { x - start_x } else { dx };
+                let dy = if y.is_finite() { y - start_y } else { dy };
+                let (w, h) = self.panel_size();
+                let from = drag_progress(axis, direction, dx, dy, current, w, h);
+                if let Some(destination) = drag_commit(direction, dx, dy, current, config) {
+                    self.begin_settle(direction, destination, true, from);
+                } else if from > 0.0 {
+                    if let Some(adjacent) = resolve_swipe(current, direction) {
+                        self.begin_settle(direction, adjacent, false, from);
                     }
-                    self.suppress_click.set(true);
-                    self.gesture.set(Gesture::Idle);
                 }
+                self.suppress_click.set(true);
+                self.gesture.set(Gesture::Idle);
+            }
             Gesture::Consumed { pointer_id: pid } if pid == pointer_id => {
                 self.suppress_click.set(true);
                 self.gesture.set(Gesture::Idle);
@@ -282,7 +344,9 @@ impl KeyboardState {
     /// swipe part-way through its travel. Release or an explicit cancel finalizes it.
     pub fn pointer_leave(&mut self, pointer_id: i32) {
         match (self.gesture)() {
-            Gesture::Pending { pointer_id: pid, .. } if pid == pointer_id => {
+            Gesture::Pending {
+                pointer_id: pid, ..
+            } if pid == pointer_id => {
                 self.hold.set(None);
                 self.suppress_click.set(true);
                 self.gesture.set(Gesture::Idle);
@@ -351,7 +415,9 @@ impl KeyboardState {
     /// and press-scale), which bubbles through the track, so only accept it once the settle has
     /// been running for essentially its full duration.
     pub fn settle_transition_end(&mut self) {
-        let Some(settle) = (self.settle)() else { return };
+        let Some(settle) = (self.settle)() else {
+            return;
+        };
         if settle.started.elapsed() >= Duration::from_millis(SETTLE_MIN_ELAPSED_MS) {
             self.finish_settle();
         }
@@ -398,7 +464,13 @@ impl KeyboardState {
     #[must_use]
     pub fn preview_direction(&self) -> Option<SwipeDirection> {
         match (self.gesture)() {
-            Gesture::Dragging { direction, dx, dy, axis, .. } => {
+            Gesture::Dragging {
+                direction,
+                dx,
+                dy,
+                axis,
+                ..
+            } => {
                 let (w, h) = self.panel_size();
                 if drag_progress(axis, direction, dx, dy, (self.mode)(), w, h) > 0.0 {
                     resolve_swipe((self.mode)(), direction).map(|_| direction)
@@ -425,7 +497,14 @@ impl KeyboardState {
                 Some(adjacent_class(settle.direction)),
             );
         }
-        if let Gesture::Dragging { axis, direction, dx, dy, .. } = (self.gesture)() {
+        if let Gesture::Dragging {
+            axis,
+            direction,
+            dx,
+            dy,
+            ..
+        } = (self.gesture)()
+        {
             let current = (self.mode)();
             let (w, h) = self.panel_size();
             let progress = drag_progress(axis, direction, dx, dy, current, w, h);

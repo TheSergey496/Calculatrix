@@ -20,7 +20,11 @@ fn flatten(node: &Notation, out: &mut String) {
                 flatten(part, out);
             }
         }
-        Notation::Fraction { numerator, denominator, .. } => {
+        Notation::Fraction {
+            numerator,
+            denominator,
+            ..
+        } => {
             out.push('(');
             flatten(numerator, out);
             out.push_str(")/(");
@@ -45,7 +49,12 @@ fn flat(node: &Notation) -> String {
 /// Assert the top-level node is a fraction and return its flattened numerator/denominator.
 fn fraction_parts(text: &str) -> (String, String) {
     let node = notation(text);
-    let Notation::Fraction { numerator, denominator, .. } = node else {
+    let Notation::Fraction {
+        numerator,
+        denominator,
+        ..
+    } = node
+    else {
         panic!("expected a top-level fraction for {text:?}");
     };
     (flat(&numerator), flat(&denominator))
@@ -62,7 +71,7 @@ fn insert_at(text: &str, offset: usize, payload: &str) -> InputBuffer {
 fn value(text: &str) -> String {
     match evaluate(text, Precision::default()) {
         Outcome::Value(v) => v,
-        other => panic!("expected a value for {text:?}, got {other:?}"),
+        other @ Outcome::Error(_) => panic!("expected a value for {text:?}, got {other:?}"),
     }
 }
 
@@ -104,8 +113,14 @@ fn every_operator_stays_in_the_numerator_middle() {
         assert_eq!(b.text(), expected, "operator {op}");
         let (num, den) = fraction_parts(b.text());
         assert_eq!(den, "4567", "denominator must be untouched for {op}");
-        assert!(num.contains(op) || op == "^", "operator must be in the numerator for {op}");
-        assert!(b.caret().edge.is_none(), "caret must stay interior for {op}");
+        assert!(
+            num.contains(op) || op == "^",
+            "operator must be in the numerator for {op}"
+        );
+        assert!(
+            b.caret().edge.is_none(),
+            "caret must stay interior for {op}"
+        );
         assert_traversable(b.text());
     }
     assert_eq!(value("(12+34)/4567"), "0.01");
@@ -127,8 +142,14 @@ fn every_operator_stays_in_the_denominator_middle() {
         assert_eq!(b.text(), expected, "operator {op}");
         let (num, den) = fraction_parts(b.text());
         assert_eq!(num, "1234", "numerator must be untouched for {op}");
-        assert!(den.contains(op) || op == "^", "operator must be in the denominator for {op}");
-        assert!(b.caret().edge.is_none(), "caret must stay interior for {op}");
+        assert!(
+            den.contains(op) || op == "^",
+            "operator must be in the denominator for {op}"
+        );
+        assert!(
+            b.caret().edge.is_none(),
+            "caret must stay interior for {op}"
+        );
         assert_traversable(b.text());
     }
     assert_eq!(value("1234/(45+67)"), "11.02");
@@ -332,7 +353,11 @@ fn caret_lands_after_the_operator_inside_the_numerator_and_navigates() {
     b.move_left();
     assert_eq!(b.cursor(), 3);
     b.move_right();
-    assert_eq!(b.caret(), here, "left then right must return to the same caret");
+    assert_eq!(
+        b.caret(),
+        here,
+        "left then right must return to the same caret"
+    );
     assert_traversable(b.text());
 }
 

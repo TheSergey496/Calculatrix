@@ -47,7 +47,10 @@ fn calculus_has_live_keys_and_only_clearly_later_futures() {
     for key in calculus::KEYS {
         if key.action == KeyAction::Future {
             assert!(
-                matches!(key.label, "lim" | "\u{222b}" | "\u{222c}" | "\u{222e}" | "\u{2207}"),
+                matches!(
+                    key.label,
+                    "lim" | "\u{222b}" | "\u{222c}" | "\u{222e}" | "\u{2207}"
+                ),
                 "unexpected future key {}",
                 key.label
             );
@@ -59,7 +62,12 @@ fn calculus_has_live_keys_and_only_clearly_later_futures() {
 fn calculus_has_no_ordinary_variable_keys() {
     // Ordinary variables are not permanent Calculus keys; the index has its own dedicated key.
     for key in calculus::KEYS {
-        assert_ne!(key.kind, KeyKind::Variable, "unexpected variable key {}", key.label);
+        assert_ne!(
+            key.kind,
+            KeyKind::Variable,
+            "unexpected variable key {}",
+            key.label
+        );
         assert!(
             !matches!(key.label, "x" | "y" | "z"),
             "ordinary variable key {} must not appear in Calculus",
@@ -74,18 +82,28 @@ fn calculus_has_no_ordinary_variable_keys() {
 
 #[test]
 fn calculus_has_exactly_one_dedicated_index_key() {
-    let count = calculus::KEYS.iter().filter(|key| key.action == KeyAction::Index).count();
+    let count = calculus::KEYS
+        .iter()
+        .filter(|key| key.action == KeyAction::Index)
+        .count();
     assert_eq!(count, 1, "the bound index must have its own dedicated key");
 }
 
 #[test]
 fn index_picker_letters_are_valid_and_distinct() {
-    let letters: Vec<&str> = calculus::INDEX_GROUP.options.iter().map(|o| o.template).collect();
+    let letters: Vec<&str> = calculus::INDEX_GROUP
+        .options
+        .iter()
+        .map(|o| o.template)
+        .collect();
     let unique: std::collections::HashSet<_> = letters.iter().collect();
     assert_eq!(unique.len(), letters.len());
     for letter in &letters {
         assert_eq!(letter.len(), 1);
-        assert!(!matches!(*letter, "e" | "i" | "d"), "reserved letter {letter}");
+        assert!(
+            !matches!(*letter, "e" | "i" | "d"),
+            "reserved letter {letter}"
+        );
     }
     assert!(letters.contains(&"k"));
     assert!(letters.contains(&"n"));
@@ -114,7 +132,11 @@ fn basic_gains_powers_constants_and_contextual_e() {
     assert!(templates.contains(&"^2"));
     assert!(templates.contains(&"^"));
     assert!(templates.contains(&"pi"));
-    assert!(basic::KEYS.iter().any(|key| key.action == KeyAction::InsertE));
+    assert!(
+        basic::KEYS
+            .iter()
+            .any(|key| key.action == KeyAction::InsertE)
+    );
 }
 
 #[test]
@@ -129,7 +151,10 @@ fn advanced_modes_have_disjoint_planned_labels() {
     for (index, a) in planned.iter().enumerate() {
         for b in planned.iter().skip(index + 1) {
             for label in a {
-                assert!(!b.contains(label), "planned key appears in two advanced modes: {label}");
+                assert!(
+                    !b.contains(label),
+                    "planned key appears in two advanced modes: {label}"
+                );
             }
         }
     }

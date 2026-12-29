@@ -6,8 +6,8 @@ use crate::components::virtual_keyboard::gesture_handler::{KeyboardMode, mode_fo
 use crate::components::virtual_keyboard::matrices::MatricesKeys;
 use crate::components::virtual_keyboard::overlay::{self, Bounds};
 use crate::components::virtual_keyboard::shared_row::SharedRow;
-use crate::state::keyboard::{ActiveOverlay, SETTLE_MS};
 use crate::state::KeyboardState;
+use crate::state::keyboard::{ActiveOverlay, SETTLE_MS};
 use dioxus::prelude::*;
 
 /// The keyboard is a physically draggable panel. While a drag is active the track translates by
@@ -124,7 +124,11 @@ fn KeyOverlay(active: ActiveOverlay) -> Element {
     let content_width = layout.cols as f64 * overlay::CELL;
     let style = format!(
         "left: {}px; top: {}px; width: {}px; grid-template-columns: repeat({}, {}px);",
-        layout.left, layout.top, content_width, layout.cols, overlay::CELL
+        layout.left,
+        layout.top,
+        content_width,
+        layout.cols,
+        overlay::CELL
     );
     rsx! {
         div { class: "key-overlay", style: "{style}",

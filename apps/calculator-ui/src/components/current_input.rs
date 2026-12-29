@@ -196,7 +196,9 @@ fn move_vertically(
         Some(width) => math_layout::layout_notation_within(&node, width),
         None => math_layout::layout_notation(&node),
     };
-    let Some(action) = math_layout::vertical_step(&layout, direction) else { return };
+    let Some(action) = math_layout::vertical_step(&layout, direction) else {
+        return;
+    };
     match action {
         HitAction::AfterSymbol(span) => {
             let caret = session.cursor_after_symbol(span);
